@@ -383,8 +383,12 @@ def perform_multistage_refinement(
     preprocessing_params: dict,
     method: int,
     preprocessing_cache: dict | None = None,
+    normal_mode: str = "robust",
+    stage_callback=None,
 ):
     """Refine the extrinsic transform with a voxel pyramid."""
+    if normal_mode not in {"legacy", "robust"}:
+        raise ValueError(f"Unsupported normal mode: {normal_mode!r}")
     current_transform = initial_transform
     final_result = None
     final_source_stage = None
@@ -419,14 +423,43 @@ def perform_multistage_refinement(
             "  -> Max correspondence distance %.3f m", max_correspondence_distance
         )
 
+        if normal_mode == "robust" and method == 1:
+            target_stage_for_icp = copy.deepcopy(target_stage)
+            target_stage_for_icp.covariances = o3d.utility.Matrix3dVector()
+            target_stage_for_icp.estimate_normals(
+                o3d.geometry.KDTreeSearchParamHybrid(
+                    radius=max(voxel_size * 2, 0.5), max_nn=30
+                )
+            )
+            source_stage_for_icp = source_stage
+        elif normal_mode == "robust" and method == 2:
+            source_stage_for_icp = copy.deepcopy(source_stage)
+            target_stage_for_icp = copy.deepcopy(target_stage)
+            for cloud in (source_stage_for_icp, target_stage_for_icp):
+                cloud.normals = o3d.utility.Vector3dVector()
+                cloud.covariances = o3d.utility.Matrix3dVector()
+        else:
+            source_stage_for_icp = source_stage
+            target_stage_for_icp = target_stage
+
         result = perform_icp_registration(
-            source_stage,
-            target_stage,
+            source_stage_for_icp,
+            target_stage_for_icp,
             current_transform,
             max_correspondence_distance,
             max_iteration,
             method,
         )
+        if stage_callback is not None:
+            stage_callback(
+                stage_index,
+                voxel_size,
+                max_correspondence_distance,
+                source_stage_for_icp,
+                target_stage_for_icp,
+                current_transform.copy(),
+                result,
+            )
         current_transform = result.transformation
         final_result = result
         final_source_stage = source_stage
@@ -456,9 +489,11 @@ def calibrate_lidar_extrinsic(
     target_cloud: o3d.geometry.PointCloud,
     is_draw_registration: bool = False,
     preprocessing_params: dict = None,
-    method: int = 1,
+    method: int = 2,
     initial_transform: np.ndarray | None = None,
     preprocessing_cache: dict | None = None,
+    normal_mode: str = "robust",
+    stage_callback=None,
 ):
     """Calibrate lidar extrinsic parameters using point cloud registration.
 
@@ -466,6 +501,8 @@ def calibrate_lidar_extrinsic(
         source_cloud (o3d.geometry.PointCloud): Source point cloud.
         target_cloud (o3d.geometry.PointCloud): Target point cloud.
         is_draw_registration (bool): Whether to visualize results.
+        normal_mode (str): ``robust`` or ``legacy`` normal handling in ICP.
+        stage_callback: Optional observer of each ICP stage; unused by Semantic.
 
     Returns:
         tuple[
@@ -479,6 +516,8 @@ def calibrate_lidar_extrinsic(
     """
     if method not in {1, 2, 3, 4}:
         raise ValueError(f"Unsupported registration method: {method!r}")
+    if normal_mode not in {"legacy", "robust"}:
+        raise ValueError(f"Unsupported normal mode: {normal_mode!r}")
     if preprocessing_params is None:
         preprocessing_params = {
             "voxel_size": 0.04,
@@ -599,6 +638,8 @@ def calibrate_lidar_extrinsic(
                 preprocessing_params,
                 method,
                 preprocessing_cache,
+                normal_mode,
+                stage_callback,
             )
         )
         if registration_result is None:

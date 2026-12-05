@@ -1684,6 +1684,7 @@ def main() -> None:
                     preprocessing_params=preprocessing_params,
                     method=int(method),
                     initial_transform=initial_transform,
+                    normal_mode="legacy",
                 )
                 if final_transform is None or reg_result is None:
                     method_skips.append(

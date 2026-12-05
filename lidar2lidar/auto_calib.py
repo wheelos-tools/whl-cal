@@ -1018,6 +1018,7 @@ def calibrate_selected_edges(
                     preprocessing_params=preprocessing_params,
                     method=method,
                     initial_transform=np.array(edge["initial_transform"], dtype=float),
+                    normal_mode=getattr(args, "normal_mode", "robust"),
                 )
                 if final_transform is None or reg_result is None:
                     continue
@@ -1031,6 +1032,7 @@ def calibrate_selected_edges(
                 )
                 run_record = {
                     "method": method,
+                    "normal_mode": getattr(args, "normal_mode", "robust"),
                     "source_timestamp_ns": source_meta.timestamp_ns,
                     "target_timestamp_ns": target_meta.timestamp_ns,
                     "sync_dt_ms": float(delta_ns / 1e6),
@@ -1528,11 +1530,11 @@ def main() -> None:
         nargs="+",
         type=int,
         choices=[1, 2, 3, 4],
-        default=[2, 3],
+        default=[2],
         help=(
             "Calibration methods to compare "
             "(1: point-to-plane, 2: GICP, 3: point-to-point, "
-            "4: semantic geometry; no intensity/ring)."
+            "4: semantic geometry; no intensity/ring; default: 2)."
         ),
     )
     parser.add_argument(
@@ -1540,6 +1542,12 @@ def main() -> None:
         type=float,
         default=0.04,
         help="Voxel size for registration preprocessing.",
+    )
+    parser.add_argument(
+        "--normal-mode",
+        choices=["legacy", "robust"],
+        default="robust",
+        help="Normal handling for point-to-plane/GICP; default: robust.",
     )
     parser.add_argument(
         "--max-height",

@@ -362,6 +362,7 @@ def register_motion_clouds(
             preprocessing_params=preprocessing_params,
             method=motion_method,
             initial_transform=attempt["initial_transform"],
+            normal_mode="legacy",
         )
 
         candidate_records = []

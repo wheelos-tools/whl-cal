@@ -257,11 +257,17 @@ def main() -> None:
         "--method",
         type=int,
         choices=[1, 2, 3, 4],
-        default=1,
+        default=2,
         help=(
             "Method for registration (1: point_to_plane, 2: GICP, "
-            "3: point_to_point, 4: semantic geometry; no intensity/ring)."
+            "3: point_to_point, 4: semantic geometry; no intensity/ring; default: 2)."
         ),
+    )
+    parser.add_argument(
+        "--normal-mode",
+        choices=["legacy", "robust"],
+        default="robust",
+        help="Normal handling for point-to-plane/GICP; default: robust.",
     )
     parser.add_argument(
         "--remove-ground",
@@ -341,6 +347,7 @@ def main() -> None:
             preprocessing_params,
             method,
             initial_transform,
+            normal_mode=args.normal_mode,
         )
     )
 
