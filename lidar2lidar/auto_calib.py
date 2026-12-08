@@ -24,8 +24,11 @@ import copy
 import logging
 import os
 import sys
+import time
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import open3d as o3d
@@ -64,23 +67,42 @@ from lidar2lidar.record_utils import (
     analyze_pointcloud_roots,
     build_transform_graph,
     collect_pointcloud_metadata,
+    compute_anisotropic_information_matrix,
     compute_information_metrics,
-    discover_record_files,
+    compute_scene_observability,
+    distance_overlap_ratio,
     extract_tf_edges,
     find_missing_transform_frames,
     find_synchronized_pairs,
     get_topic_frame_ids,
+    group_record_scenes,
     infer_pointcloud_topics,
     list_topics,
     load_pointcloud_from_meta,
     load_transform_edges_from_dir,
     lookup_transform,
     merge_transform_edges,
+    prefetch_pointcloud_cache,
     save_transform_edges_to_dir,
+    select_se3_medoid_index,
     tf_tree_payload,
     topic_sensor_name,
     transform_delta_metrics,
     voxel_overlap_ratio,
+)
+from lidar2lidar.review import (
+    method_name,
+    result_record,
+    stage_collector,
+    write_pair_review,
+)
+from lidar2lidar.scene_diagnostics import (
+    auto_initialize_missing_edges,
+    build_auto_raw4_workflow_config,
+    build_scene_and_method_reports,
+    detect_raw4_corner_topics,
+    select_synchronized_pairs_across_scenes,
+    write_customer_summary_and_markdown,
 )
 from lidar2lidar.workflow import load_workflow_config, resolve_workflow_plan
 
@@ -360,6 +382,8 @@ def summarize_repeatability_runs(
 ) -> dict:
     translation_values = []
     rotation_values = []
+    healthy_translation_values = []
+    healthy_rotation_values = []
     fitness_values = []
     rmse_values = []
     per_window = []
@@ -368,24 +392,42 @@ def summarize_repeatability_runs(
             reference_transform,
             np.asarray(run["transformation"], dtype=float),
         )
+        is_healthy = (
+            not run.get("information_matrix", {}).get("degenerate", False)
+            and run.get("observability", {}).get("feature_status", "healthy")
+            == "healthy"
+        )
         translation_values.append(float(delta["translation_norm_m"]))
         rotation_values.append(float(delta["rotation_deg"]))
+        if is_healthy:
+            healthy_translation_values.append(float(delta["translation_norm_m"]))
+            healthy_rotation_values.append(float(delta["rotation_deg"]))
         fitness_values.append(float(run["fitness"]))
         rmse_values.append(float(run["inlier_rmse"]))
         per_window.append(
             {
+                "scene_id": run.get("scene_id"),
                 "source_timestamp_ns": int(run["source_timestamp_ns"]),
                 "target_timestamp_ns": int(run["target_timestamp_ns"]),
                 "sync_dt_ms": float(run["sync_dt_ms"]),
                 "fitness": float(run["fitness"]),
                 "inlier_rmse": float(run["inlier_rmse"]),
+                "feature_status": run.get("observability", {}).get("feature_status"),
                 "delta_to_reference": delta,
             }
         )
+    use_healthy = len(healthy_translation_values) >= 2
     return {
         "window_count": len(runs),
-        "translation_to_reference_m": summarize_values(translation_values),
-        "rotation_to_reference_deg": summarize_values(rotation_values),
+        "healthy_window_count": len(healthy_translation_values),
+        "translation_to_reference_m": summarize_values(
+            healthy_translation_values if use_healthy else translation_values
+        ),
+        "rotation_to_reference_deg": summarize_values(
+            healthy_rotation_values if use_healthy else rotation_values
+        ),
+        "all_windows_translation_to_reference_m": summarize_values(translation_values),
+        "all_windows_rotation_to_reference_deg": summarize_values(rotation_values),
         "fitness": summarize_values(fitness_values),
         "inlier_rmse": summarize_values(rmse_values),
         "per_window": per_window,
@@ -398,16 +440,14 @@ def _single_direction_unmatched_ratio(
     *,
     distance_threshold_m: float,
 ) -> float | None:
+    from scipy.spatial import cKDTree
+
     source_points = np.asarray(source_cloud.points)
-    if source_points.size == 0 or len(target_cloud.points) == 0:
+    target_points = np.asarray(target_cloud.points)
+    if source_points.size == 0 or target_points.size == 0:
         return None
-    tree = o3d.geometry.KDTreeFlann(target_cloud)
-    unmatched = 0
-    for point in source_points:
-        count, _, distance2 = tree.search_knn_vector_3d(point, 1)
-        if count <= 0 or distance2[0] > float(distance_threshold_m) ** 2:
-            unmatched += 1
-    return float(unmatched / source_points.shape[0])
+    dists, _ = cKDTree(target_points).query(source_points, k=1)
+    return float(np.mean(dists > float(distance_threshold_m)))
 
 
 def estimate_bidirectional_unmatched_ratio(
@@ -418,10 +458,22 @@ def estimate_bidirectional_unmatched_ratio(
     distance_threshold_m: float,
     voxel_size: float,
 ) -> float | None:
+    from lidar2lidar.fov import estimate_angular_support, shared_fov_clouds
+
     source_down = source_cloud.voxel_down_sample(voxel_size)
     target_down = target_cloud.voxel_down_sample(voxel_size)
     if len(source_down.points) == 0 or len(target_down.points) == 0:
         return None
+    try:
+        src_sup = estimate_angular_support([np.asarray(source_down.points)])
+        tgt_sup = estimate_angular_support([np.asarray(target_down.points)])
+        shared_src, shared_tgt, _ = shared_fov_clouds(
+            source_down, target_down, transform, src_sup, tgt_sup
+        )
+        if len(shared_src.points) >= 50 and len(shared_tgt.points) >= 50:
+            source_down, target_down = shared_src, shared_tgt
+    except Exception:
+        pass
     aligned_source = copy.deepcopy(source_down)
     aligned_source.transform(transform)
     forward = _single_direction_unmatched_ratio(
@@ -447,17 +499,32 @@ def build_scene_sufficiency_report(
     load_cloud,
     cloud_cache: dict,
     config: dict,
+    record_to_scene: dict[str, str] | None = None,
+    edge_transforms: dict[str, np.ndarray] | None = None,
 ) -> dict:
     relation_reports = []
     suggestions = []
     valid_relation_count = 0
     for relation in relations:
-        matches = find_synchronized_pairs(
+        rel_transform = (
+            edge_transforms.get(relation["relation_id"])
+            if edge_transforms is not None
+            else None
+        )
+        eval_transform = (
+            np.asarray(rel_transform, dtype=float)
+            if rel_transform is not None
+            else np.asarray(relation["initial_transform"], dtype=float)
+        )
+        scene_matches = select_synchronized_pairs_across_scenes(
             metadata_by_topic.get(relation["source_topic"], []),
             metadata_by_topic.get(relation["target_topic"], []),
             sync_threshold_ns,
             max_pairs=int(config["max_windows_per_relation"]),
+            record_to_scene=record_to_scene,
+            samples_per_scene=1,
         )
+        matches = [(s, t, dt) for s, t, dt, _ in scene_matches]
         windows = []
         valid_windows = 0
         for source_meta, target_meta, delta_ns in matches:
@@ -470,10 +537,7 @@ def build_scene_sufficiency_report(
                 reference_target_meta=target_meta,
                 topic_transforms={
                     relation["target_topic"]: np.eye(4, dtype=float),
-                    relation["source_topic"]: np.asarray(
-                        relation["initial_transform"],
-                        dtype=float,
-                    ),
+                    relation["source_topic"]: eval_transform,
                 },
                 metadata_by_topic={
                     relation["target_topic"]: [target_meta],
@@ -488,7 +552,7 @@ def build_scene_sufficiency_report(
                 downsample_voxel_size=0.10,
                 plane_distance_threshold=0.08,
                 max_planes=4,
-                min_plane_points=400,
+                min_plane_points=250,
                 corner_angle_tolerance_deg=20.0,
                 corner_distance_threshold_m=0.12,
                 slice_bin_size_m=0.25,
@@ -497,7 +561,7 @@ def build_scene_sufficiency_report(
             unmatched_ratio = estimate_bidirectional_unmatched_ratio(
                 source_cloud,
                 target_cloud,
-                transform=np.asarray(relation["initial_transform"], dtype=float),
+                transform=eval_transform,
                 distance_threshold_m=float(config["dynamic_distance_threshold_m"]),
                 voxel_size=0.20,
             )
@@ -631,11 +695,16 @@ def build_candidate_pairs(
     sync_threshold_ns: int,
     overlap_voxel_size: float,
     cloud_cache: dict | None = None,
+    record_to_scene: dict[str, str] | None = None,
 ) -> list[dict]:
     if cloud_cache is None:
         cloud_cache = {}
     topics = list(topic_infos)
     candidate_pairs: list[dict] = []
+    pending_pairs: list[
+        tuple[dict, np.ndarray, list[tuple[object, object, int, str]]]
+    ] = []
+    metas_to_prefetch = []
 
     for index_a in range(len(topics)):
         for index_b in range(index_a + 1, len(topics)):
@@ -671,28 +740,60 @@ def build_candidate_pairs(
                 candidate_pairs.append(pair_record)
                 continue
 
-            matches = find_synchronized_pairs(
+            matches = select_synchronized_pairs_across_scenes(
                 metadata_by_topic[topic_a],
                 metadata_by_topic[topic_b],
                 sync_threshold_ns,
                 max_pairs=1,
+                record_to_scene=record_to_scene,
+                samples_per_scene=1,
             )
             if not matches:
                 pair_record["reason"] = "no_synced_frames"
                 candidate_pairs.append(pair_record)
                 continue
 
-            source_meta, target_meta, delta_ns = matches[0]
+            pair_record["sync_dt_ms"] = float(np.median([m[2] for m in matches]) / 1e6)
+            pair_record["initial_transform"] = initial_transform.tolist()
+            pending_pairs.append((pair_record, initial_transform, matches))
+            for source_meta, target_meta, _, _ in matches:
+                for meta in (source_meta, target_meta):
+                    if (
+                        getattr(meta, "record_path", None)
+                        and (str(meta.topic), int(meta.timestamp_ns)) not in cloud_cache
+                    ):
+                        metas_to_prefetch.append(meta)
+
+    if metas_to_prefetch:
+        cloud_cache.update(prefetch_pointcloud_cache(metas_to_prefetch))
+
+    for pair_record, initial_transform, matches in pending_pairs:
+        overlaps = []
+        voxel_overlaps = []
+        per_scene_overlap = {}
+        for source_meta, target_meta, _, scene_id in matches:
             source_cloud = load_cached_cloud(source_meta, cloud_cache)
             target_cloud = load_cached_cloud(target_meta, cloud_cache)
-            overlap_ratio = voxel_overlap_ratio(
+            ov = distance_overlap_ratio(
+                source_cloud,
+                target_cloud,
+                initial_transform,
+                distance_threshold_m=overlap_voxel_size,
+                voxel_size=min(overlap_voxel_size * 0.5, 0.25),
+            )
+            vox_ov = voxel_overlap_ratio(
                 source_cloud, target_cloud, initial_transform, overlap_voxel_size
             )
+            overlaps.append(float(ov))
+            voxel_overlaps.append(float(vox_ov))
+            per_scene_overlap[scene_id] = float(ov)
 
-            pair_record["overlap_ratio"] = float(overlap_ratio)
-            pair_record["sync_dt_ms"] = float(delta_ns / 1e6)
-            pair_record["initial_transform"] = initial_transform.tolist()
-            candidate_pairs.append(pair_record)
+        pair_record["overlap_ratio"] = float(max(overlaps))
+        pair_record["median_overlap_ratio"] = float(np.median(overlaps))
+        pair_record["voxel_grid_overlap_ratio"] = float(max(voxel_overlaps))
+        if len(per_scene_overlap) > 1:
+            pair_record["per_scene_overlap"] = per_scene_overlap
+        candidate_pairs.append(pair_record)
 
     candidate_pairs.sort(
         key=lambda item: (
@@ -721,18 +822,25 @@ def summarize_method_runs(method: int, runs: list[dict]) -> dict:
     degenerate_runs = int(
         sum(1 for run in runs if run["information_matrix"]["degenerate"])
     )
-    best_run = sorted(
-        runs,
-        key=lambda run: (
-            run["information_matrix"]["degenerate"],
-            -run["fitness"],
-            run["inlier_rmse"],
-            run["delta_to_initial"]["rotation_deg"],
-        ),
-    )[0]
+    healthy_runs = [
+        run
+        for run in runs
+        if not run["information_matrix"]["degenerate"]
+        and run.get("observability", {}).get("feature_status", "healthy") == "healthy"
+    ]
+    pool = (
+        healthy_runs
+        or [run for run in runs if not run["information_matrix"]["degenerate"]]
+        or runs
+    )
+    medoid_idx = select_se3_medoid_index(
+        [np.asarray(run["transformation"], dtype=float) for run in pool]
+    )
+    best_run = pool[medoid_idx]
     return {
         "method": method,
         "runs": len(runs),
+        "healthy_runs": len(healthy_runs),
         "avg_fitness": avg_fitness,
         "avg_inlier_rmse": avg_rmse,
         "avg_delta_translation_m": avg_delta_translation,
@@ -744,6 +852,7 @@ def summarize_method_runs(method: int, runs: list[dict]) -> dict:
         "condition_number_distribution": summarize_values(condition_number_values),
         "degenerate_runs": degenerate_runs,
         "best_run": best_run,
+        "all_runs": runs,
     }
 
 
@@ -779,6 +888,10 @@ def prepare_output_layout(output_dir: Path) -> tuple[Path, Path, Path, Path]:
         diagnostics_dir / "calibration.yaml",
         diagnostics_dir / "loop_closure.yaml",
         diagnostics_dir / "scene_sufficiency.yaml",
+        diagnostics_dir / "scene_comparison.yaml",
+        diagnostics_dir / "scene_comparison.csv",
+        diagnostics_dir / "method_comparison.yaml",
+        diagnostics_dir / "method_comparison.csv",
         diagnostics_dir / "visual_evaluation.yaml",
         diagnostics_dir / "merged_cloud.pcd",
         diagnostics_dir / "merged_cloud_baseline_colored.ply",
@@ -790,9 +903,9 @@ def prepare_output_layout(output_dir: Path) -> tuple[Path, Path, Path, Path]:
         if diagnostics_file.exists() and diagnostics_file.is_file():
             diagnostics_file.unlink()
 
-    initial_guess_dir = output_dir / "initial_guess"
+    initial_guess_dir = diagnostics_dir / "initial_guess"
     calibrated_dir = output_dir / "calibrated"
-    loop_closed_dir = output_dir / "loop_closed"
+    loop_closed_dir = diagnostics_dir / "loop_closed"
     clean_generated_yaml_dir(initial_guess_dir)
     clean_generated_yaml_dir(calibrated_dir)
     clean_generated_yaml_dir(loop_closed_dir)
@@ -964,6 +1077,11 @@ def calibrate_selected_edges(
     sync_threshold_ns: int,
     args,
     cloud_cache: dict | None = None,
+    review_dir: Path | None = None,
+    review_paths: list | None = None,
+    review_errors: list | None = None,
+    record_to_scene: dict[str, str] | None = None,
+    samples_per_scene: int = 1,
 ) -> tuple[list[dict], list[dict]]:
     if cloud_cache is None:
         cloud_cache = {}
@@ -980,7 +1098,39 @@ def calibrate_selected_edges(
         "remove_walls": args.remove_walls,
     }
 
-    for edge in selected_edges:
+    edge_matches: dict[int, list[tuple]] = {}
+    metas_to_prefetch = []
+    for edge_index, edge in enumerate(selected_edges):
+        if record_to_scene is not None:
+            matches = select_synchronized_pairs_across_scenes(
+                metadata_by_topic[edge["source_topic"]],
+                metadata_by_topic[edge["registration_target_topic"]],
+                sync_threshold_ns,
+                max_pairs=args.max_samples,
+                record_to_scene=record_to_scene,
+                samples_per_scene=samples_per_scene,
+            )
+            for s_meta, t_meta, _, _ in matches:
+                for meta in (s_meta, t_meta):
+                    if (
+                        getattr(meta, "record_path", None)
+                        and (str(meta.topic), int(meta.timestamp_ns)) not in cloud_cache
+                    ):
+                        metas_to_prefetch.append(meta)
+        else:
+            raw_matches = find_synchronized_pairs(
+                metadata_by_topic[edge["source_topic"]],
+                metadata_by_topic[edge["registration_target_topic"]],
+                sync_threshold_ns,
+                max_pairs=args.max_samples,
+            )
+            matches = [(s, t, dt, "scene_0") for s, t, dt in raw_matches]
+        edge_matches[edge_index] = matches
+
+    if metas_to_prefetch:
+        cloud_cache.update(prefetch_pointcloud_cache(metas_to_prefetch))
+
+    for edge_index, edge in enumerate(selected_edges):
         logging.info(
             "Calibrating %s -> %s using target cloud %s with overlap %.3f",
             edge["source_topic"],
@@ -988,12 +1138,7 @@ def calibrate_selected_edges(
             edge["registration_target_topic"],
             edge["overlap_ratio"],
         )
-        matches = find_synchronized_pairs(
-            metadata_by_topic[edge["source_topic"]],
-            metadata_by_topic[edge["registration_target_topic"]],
-            sync_threshold_ns,
-            max_pairs=args.max_samples,
-        )
+        matches = edge_matches.get(edge_index, [])
         if not matches:
             skipped_edges.append(
                 {
@@ -1004,23 +1149,41 @@ def calibrate_selected_edges(
             continue
 
         method_runs: dict[int, list[dict]] = defaultdict(list)
-        for source_meta, target_meta, delta_ns in matches:
+        for source_meta, target_meta, delta_ns, scene_id in matches:
             source_cloud = load_cached_cloud(source_meta, cloud_cache)
             target_cloud = load_cached_cloud(target_meta, cloud_cache)
             if len(source_cloud.points) == 0 or len(target_cloud.points) == 0:
                 continue
 
+            pair_records = {}
             for method in args.methods:
-                final_transform, _, reg_result = calibrate_lidar_extrinsic(
-                    source_cloud,
-                    target_cloud,
-                    is_draw_registration=False,
-                    preprocessing_params=preprocessing_params,
-                    method=method,
-                    initial_transform=np.array(edge["initial_transform"], dtype=float),
-                    normal_mode=getattr(args, "normal_mode", "robust"),
-                )
-                if final_transform is None or reg_result is None:
+                mode = getattr(args, "normal_mode", "robust")
+                initial = np.array(edge["initial_transform"], dtype=float)
+                stages = []
+                t_start = time.monotonic()
+                try:
+                    final_transform, _, reg_result = calibrate_lidar_extrinsic(
+                        source_cloud,
+                        target_cloud,
+                        is_draw_registration=False,
+                        preprocessing_params=preprocessing_params,
+                        method=method,
+                        initial_transform=initial,
+                        normal_mode=mode,
+                        stage_callback=stage_collector(initial, stages),
+                        auto_coarse_fallback=bool(getattr(args, "auto_init", False)),
+                    )
+                except Exception as exc:
+                    logging.exception("Registration method %d failed", method)
+                    record = result_record(method, mode, None, None, str(exc))
+                    record["stages"] = stages
+                    pair_records[method_name(method, mode)] = record
+                    continue
+                runtime_s = float(time.monotonic() - t_start)
+                record = result_record(method, mode, final_transform, reg_result)
+                record["stages"] = stages
+                pair_records[method_name(method, mode)] = record
+                if record["status"] != "success":
                     continue
 
                 info_metrics = compute_information_metrics(
@@ -1030,22 +1193,73 @@ def calibrate_selected_edges(
                     max_correspondence_distance=max(args.voxel_size * 5, 0.1),
                     downsample_voxel_size=max(args.voxel_size, 0.1),
                 )
+                try:
+                    aniso_info = compute_anisotropic_information_matrix(
+                        source_cloud,
+                        target_cloud,
+                        final_transform,
+                        max_correspondence_distance=0.35,
+                        downsample_voxel_size=max(args.voxel_size, 0.12),
+                    )
+                    if aniso_info is not None:
+                        info_metrics["anisotropic_matrix"] = aniso_info.tolist()
+                except Exception:
+                    pass
+                obs_metrics = compute_scene_observability(
+                    source_cloud, target_cloud, final_transform
+                )
                 run_record = {
+                    "scene_id": scene_id,
                     "method": method,
-                    "normal_mode": getattr(args, "normal_mode", "robust"),
+                    "normal_mode": mode,
                     "source_timestamp_ns": source_meta.timestamp_ns,
                     "target_timestamp_ns": target_meta.timestamp_ns,
                     "sync_dt_ms": float(delta_ns / 1e6),
                     "fitness": float(reg_result.fitness),
                     "inlier_rmse": float(reg_result.inlier_rmse),
+                    "runtime_s": runtime_s,
                     "transformation": final_transform.tolist(),
                     "delta_to_initial": transform_delta_metrics(
                         np.array(edge["initial_transform"], dtype=float),
                         final_transform,
                     ),
                     "information_matrix": info_metrics,
+                    "observability": obs_metrics,
                 }
                 method_runs[method].append(run_record)
+
+            if review_dir is not None:
+                pair_dir = review_dir / (
+                    f"edge_{edge_index:03d}_{scene_id}_{source_meta.timestamp_ns}_"
+                    f"{target_meta.timestamp_ns}"
+                )
+                try:
+                    path = write_pair_review(
+                        pair_dir,
+                        source_cloud,
+                        target_cloud,
+                        np.asarray(edge["initial_transform"], dtype=float),
+                        pair_records,
+                        preprocessing_params,
+                        {
+                            "scene_id": scene_id,
+                            "source_topic": edge["source_topic"],
+                            "target_topic": edge["registration_target_topic"],
+                            "source_frame": edge["source_frame"],
+                            "target_frame": edge["target_frame"],
+                            "source_timestamp_ns": source_meta.timestamp_ns,
+                            "target_timestamp_ns": target_meta.timestamp_ns,
+                            "sync_dt_ms": float(delta_ns / 1e6),
+                        },
+                    )
+                    if review_paths is not None:
+                        review_paths.append(str(path.resolve()))
+                except Exception as exc:
+                    logging.exception("Could not save pair review to %s", pair_dir)
+                    if review_errors is not None:
+                        review_errors.append(
+                            {"path": str(pair_dir.resolve()), "reason": str(exc)}
+                        )
 
         if not method_runs:
             skipped_edges.append(
@@ -1067,7 +1281,22 @@ def calibrate_selected_edges(
                 summary["avg_delta_rotation_deg"],
             )
         )
-        chosen_summary = method_summaries[0]
+        if getattr(args, "compare_methods", False) or 2 in args.methods:
+            chosen_summary = next(
+                (summary for summary in method_summaries if summary["method"] == 2),
+                None,
+            )
+            if chosen_summary is None:
+                skipped_edges.append(
+                    {
+                        **edge,
+                        "reason": "primary_gicp_failed",
+                        "candidate_method_summaries": method_summaries,
+                    }
+                )
+                continue
+        else:
+            chosen_summary = method_summaries[0]
         chosen_run = chosen_summary["best_run"]
         chosen_method_runs = method_runs[chosen_summary["method"]]
         repeatability = summarize_repeatability_runs(
@@ -1249,7 +1478,10 @@ def build_metrics_output(
                     "degenerate": bool(info_metrics["degenerate"]),
                     "eigenvalues": info_metrics["eigenvalues"],
                 },
-                "method_summaries": edge_result["method_summaries"],
+                "method_summaries": [
+                    {k: v for k, v in summary.items() if k != "all_runs"}
+                    for summary in edge_result["method_summaries"]
+                ],
             }
         )
 
@@ -1453,47 +1685,35 @@ def write_calibrated_edge_files(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Automatic multi-LiDAR calibration pipeline for Apollo record files."
+        description=(
+            "Automatic multi-LiDAR calibration (GICP baseline, multi-scene consensus, "
+            "and BEV diagnostic visualization)."
+        )
     )
     input_group = parser.add_mutually_exclusive_group(required=True)
     input_group.add_argument(
         "--record-path",
-        help="Path to a .record file or a directory containing split record files.",
+        help="Path to a .record file or a directory containing static-scene recordings.",
     )
     input_group.add_argument(
         "--prepared-dataset-yaml",
         default=None,
-        help="Path to diagnostics/prepared_rig_dataset.yaml generated by lidar2lidar-rig-dataset.",
+        help="Optional path to prepared_rig_dataset.yaml.",
     )
     parser.add_argument(
         "--output-dir",
         default="outputs/lidar2lidar/auto_calib",
-        help="Directory for reports and output files.",
+        help="Output directory for calibrated_tf.yaml, customer_summary.yaml, summary.md, and visuals/.",
     )
     parser.add_argument(
         "--conf-dir",
         default="lidar2lidar/conf",
-        help="Directory that stores fallback extrinsics YAML files.",
-    )
-    parser.add_argument(
-        "--prefer-conf-tf",
-        action="store_true",
-        help="Use conf-dir extrinsics as the preferred initial TF when the same edge also exists in the record.",
-    )
-    parser.add_argument(
-        "--workflow-yaml",
-        default=None,
-        help="Optional workflow YAML that defines relation planning, scene sufficiency thresholds, repeatability windows, and visualization settings.",
-    )
-    parser.add_argument(
-        "--bootstrap-conf",
-        action="store_true",
-        help="Export record-derived static TF edges into the conf directory.",
+        help="Optional directory with fallback *_extrinsics.yaml priors.",
     )
     parser.add_argument(
         "--target-topic",
         default=None,
-        help="Target point cloud topic. If omitted, the pipeline selects one automatically.",
+        help="Target point cloud topic (auto-selected if omitted).",
     )
     parser.add_argument(
         "--source-topics",
@@ -1502,122 +1722,133 @@ def main() -> None:
         help="Optional explicit source point cloud topics.",
     )
     parser.add_argument(
-        "--sync-threshold-ms",
+        "--voxel-size",
         type=float,
-        default=10.0,
-        help="Maximum timestamp difference for frame synchronization.",
+        default=0.16,
+        help="Base voxel size in meters (default: 0.16; outdoor 0.12-0.20).",
     )
-    parser.add_argument(
-        "--min-overlap",
-        type=float,
-        default=0.30,
-        help="Minimum voxel overlap ratio required to calibrate a topic pair.",
+    method_group = parser.add_mutually_exclusive_group()
+    method_group.add_argument(
+        "--compare-methods",
+        action="store_true",
+        help="Also run point-to-point, point-to-plane and semantic L2L for comparison (primary stays GICP).",
     )
-    parser.add_argument(
-        "--overlap-voxel-size",
-        type=float,
-        default=0.5,
-        help="Voxel size used during overlap pre-check.",
-    )
-    parser.add_argument(
-        "--max-samples",
-        type=int,
-        default=2,
-        help="Maximum synchronized frame pairs to evaluate per selected edge.",
-    )
-    parser.add_argument(
+    method_group.add_argument(
         "--methods",
         nargs="+",
         type=int,
         choices=[1, 2, 3, 4],
         default=[2],
-        help=(
-            "Calibration methods to compare "
-            "(1: point-to-plane, 2: GICP, 3: point-to-point, "
-            "4: semantic geometry; no intensity/ring; default: 2)."
-        ),
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--voxel-size",
-        type=float,
-        default=0.04,
-        help="Voxel size for registration preprocessing.",
+        "--auto-init",
+        action="store_true",
+        help="Enable multi-scene 4-DoF BEV coarse initialization/recovery when TF is missing or off.",
     )
+    parser.add_argument(
+        "--save-debug",
+        action="store_true",
+        help="Also export per-window pair_reviews (PLY/NPZ/PNG) and merged point clouds in diagnostics/.",
+    )
+
+    adv_group = parser.add_argument_group("Advanced workflow options")
+    adv_group.add_argument(
+        "--workflow-yaml",
+        default=None,
+        help="Optional workflow YAML defining explicit edges and thresholds.",
+    )
+    adv_group.add_argument(
+        "--prefer-conf-tf",
+        action="store_true",
+        help="Prefer --conf-dir extrinsics over record TF when both exist.",
+    )
+    adv_group.add_argument(
+        "--rig-topology",
+        choices=["auto", "target_star", "perimeter_loop"],
+        default="auto",
+        help="Edge planning mode when --workflow-yaml is omitted (default: auto).",
+    )
+    adv_group.add_argument(
+        "--sync-threshold-ms",
+        type=float,
+        default=10.0,
+        help="Max timestamp skew in ms for frame pairing (default: 10.0).",
+    )
+    adv_group.add_argument(
+        "--min-overlap",
+        type=float,
+        default=0.10,
+        help="Minimum overlap ratio to keep a candidate edge (default: 0.10).",
+    )
+    adv_group.add_argument(
+        "--samples-per-scene",
+        type=int,
+        default=1,
+        help="Synchronized frame pairs sampled per scene (default: 1).",
+    )
+    adv_group.add_argument(
+        "--loop-closure",
+        action="store_true",
+        help="Enable graph loop-closure refinement on target_star topology.",
+    )
+
+    # Legacy/expert flags kept for script compatibility but hidden from --help
+    parser.add_argument("--bootstrap-conf", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--overlap-voxel-size", type=float, default=0.5, help=argparse.SUPPRESS
+    )
+    parser.add_argument("--max-samples", type=int, default=2, help=argparse.SUPPRESS)
     parser.add_argument(
         "--normal-mode",
         choices=["legacy", "robust"],
         default="robust",
-        help="Normal handling for point-to-plane/GICP; default: robust.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--max-height",
-        type=float,
-        default=None,
-        help="Optional max height filter for preprocessing.",
+        "--max-height", type=float, default=None, help=argparse.SUPPRESS
+    )
+    parser.add_argument("--remove-ground", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--remove-walls", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--min-fitness", type=float, default=0.0, help=argparse.SUPPRESS
     )
     parser.add_argument(
-        "--remove-ground",
-        action="store_true",
-        help="Remove the dominant ground plane during preprocessing.",
+        "--max-condition-number", type=float, default=1e6, help=argparse.SUPPRESS
     )
     parser.add_argument(
-        "--remove-walls",
-        action="store_true",
-        help="Remove vertical planes during preprocessing.",
+        "--save-merged-pcd", action="store_true", help=argparse.SUPPRESS
     )
     parser.add_argument(
-        "--min-fitness",
-        type=float,
-        default=0.0,
-        help="Minimum fitness required to keep a calibrated edge.",
-    )
-    parser.add_argument(
-        "--max-condition-number",
-        type=float,
-        default=1e6,
-        help="Maximum information-matrix condition number allowed for accepted edges.",
-    )
-    parser.add_argument(
-        "--save-merged-pcd",
-        action="store_true",
-        help="Save a merged point cloud for one synchronized reference timestamp.",
-    )
-    parser.add_argument(
-        "--loop-closure",
-        action="store_true",
-        help="Add a graph-based loop-closure/global-consistency refinement on top of the pairwise baseline.",
-    )
-    parser.add_argument(
-        "--loop-min-quality-score",
-        type=float,
-        default=0.005,
-        help="Minimum loop-edge quality score required to keep a graph measurement in production mode.",
+        "--loop-min-quality-score", type=float, default=0.005, help=argparse.SUPPRESS
     )
     parser.add_argument(
         "--loop-max-prior-translation-delta-m",
         type=float,
         default=3.0,
-        help="Reject loop edges whose calibrated transform drifts too far from the trusted TF prior in translation.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--loop-max-prior-rotation-delta-deg",
         type=float,
         default=20.0,
-        help="Reject loop edges whose calibrated transform drifts too far from the trusted TF prior in rotation.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--loop-prior-translation-weight",
         type=float,
         default=1.5,
-        help="Translation regularization weight that keeps loop-closure poses near the trusted rig prior.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--loop-prior-rotation-weight",
-        type=float,
-        default=6.0,
-        help="Rotation regularization weight that keeps loop-closure poses near the trusted rig prior.",
+        "--loop-prior-rotation-weight", type=float, default=6.0, help=argparse.SUPPRESS
     )
     args = parser.parse_args()
+    if args.compare_methods:
+        args.methods = [2, 3, 1, 4]
+    save_heavy_debug = bool(
+        args.save_debug or args.compare_methods or args.save_merged_pcd
+    )
     workflow_config = load_workflow_config(args.workflow_yaml)
 
     prepared_dataset = (
@@ -1625,16 +1856,30 @@ def main() -> None:
         if args.prepared_dataset_yaml is not None
         else None
     )
-    record_files = (
-        prepared_dataset.record_files
-        if prepared_dataset is not None
-        else discover_record_files(args.record_path)
+    if prepared_dataset is not None:
+        record_files = prepared_dataset.record_files
+        scenes = [{"scene_id": "prepared", "record_files": record_files}]
+    else:
+        scenes = group_record_scenes(args.record_path)
+        record_files = [rf for scene in scenes for rf in scene["record_files"]]
+    record_to_scene = {
+        rf: scene["scene_id"] for scene in scenes for rf in scene["record_files"]
+    }
+    logging.info(
+        "Discovered %d scene(s): %s", len(scenes), [s["scene_id"] for s in scenes]
     )
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     initial_guess_dir, calibrated_dir, loop_closed_dir, diagnostics_dir = (
         prepare_output_layout(output_dir)
     )
+    review_dir = (
+        diagnostics_dir
+        / "pair_reviews"
+        / (f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:8]}")
+    )
+    review_paths = []
+    review_errors = []
 
     logging.info("Using record files: %s", record_files)
     if prepared_dataset is not None:
@@ -1721,17 +1966,26 @@ def main() -> None:
     cloud_cache = {}
     sync_threshold_ns = int(args.sync_threshold_ms * 1e6)
     root_analysis = analyze_pointcloud_roots(pointcloud_frames, tf_edges)
-    candidate_pairs = build_candidate_pairs(
-        topic_infos,
-        metadata_by_topic,
-        tf_graph,
-        sync_threshold_ns,
-        args.overlap_voxel_size,
-        cloud_cache=cloud_cache,
-    )
 
-    default_target_topic = choose_target_topic(
-        topic_infos, candidate_pairs, root_analysis, args.target_topic
+    auto_corner_topics = None
+    if workflow_config is None and args.rig_topology in {"auto", "perimeter_loop"}:
+        auto_corner_topics = detect_raw4_corner_topics(pointcloud_topics)
+        if auto_corner_topics is not None and (
+            args.rig_topology == "perimeter_loop"
+            or (args.target_topic is None and not args.source_topics)
+        ):
+            workflow_config = build_auto_raw4_workflow_config(
+                auto_corner_topics,
+                min_overlap=float(args.min_overlap),
+                samples_per_scene=int(args.samples_per_scene),
+                enable_loop_closure=True,
+            )
+            logging.info("Auto-planned 4-corner perimeter loop topology.")
+
+    default_target_topic = (
+        args.target_topic
+        if args.target_topic is not None
+        else choose_target_topic(topic_infos, [], root_analysis, None)
     )
     workflow_plan = resolve_workflow_plan(
         workflow_config=workflow_config,
@@ -1745,6 +1999,55 @@ def main() -> None:
         default_enable_global_optimization=bool(args.loop_closure),
         default_save_visuals=bool(args.save_merged_pcd),
     )
+
+    init_sources: dict[str, str] = {}
+    has_any_pc_tf = any(
+        lookup_transform(tf_graph, r["source_frame"], r["target_frame"]) is not None
+        for r in workflow_plan["relations"]
+    )
+    if args.auto_init or not has_any_pc_tf:
+        tf_edges, tf_graph, init_sources = auto_initialize_missing_edges(
+            workflow_plan["relations"],
+            metadata_by_topic,
+            sync_threshold_ns,
+            tf_edges,
+            tf_graph,
+            topic_infos,
+            cloud_cache,
+            record_to_scene,
+            force_recovery=bool(args.auto_init),
+        )
+
+    candidate_pairs = build_candidate_pairs(
+        topic_infos,
+        metadata_by_topic,
+        tf_graph,
+        sync_threshold_ns,
+        args.overlap_voxel_size,
+        cloud_cache=cloud_cache,
+        record_to_scene=record_to_scene,
+    )
+    if (
+        args.workflow_yaml is None
+        and workflow_config is None
+        and args.target_topic is None
+    ):
+        default_target_topic = choose_target_topic(
+            topic_infos, candidate_pairs, root_analysis, args.target_topic
+        )
+        workflow_plan = resolve_workflow_plan(
+            workflow_config=workflow_config,
+            workflow_path=args.workflow_yaml,
+            pointcloud_topics=pointcloud_topics,
+            topic_infos=topic_infos,
+            tf_edges=tf_edges,
+            default_target_topic=default_target_topic,
+            cli_source_topics=args.source_topics,
+            default_min_overlap=float(args.min_overlap),
+            default_enable_global_optimization=bool(args.loop_closure),
+            default_save_visuals=bool(args.save_merged_pcd),
+        )
+
     target_topic = workflow_plan["target_topic"]
     target_frame = topic_infos[target_topic]["frame_id"]
     root_analysis["topics_on_preferred_root_frame"] = [
@@ -1787,6 +2090,11 @@ def main() -> None:
         sync_threshold_ns,
         args,
         cloud_cache=cloud_cache,
+        review_dir=(review_dir / "relations") if save_heavy_debug else None,
+        review_paths=review_paths,
+        review_errors=review_errors,
+        record_to_scene=record_to_scene,
+        samples_per_scene=int(args.samples_per_scene),
     )
     skipped_edges = skipped_precheck + skipped_edges
 
@@ -1808,6 +2116,11 @@ def main() -> None:
     initial_guess_files = save_transform_edges_to_dir(
         initial_guess_dir, pointcloud_related_static_edges
     )
+    calibrated_edge_transforms = {
+        er["relation_id"]: np.asarray(er["best_run"]["transformation"], dtype=float)
+        for er in edge_results
+        if er.get("relation_id")
+    }
     scene_sufficiency_report = build_scene_sufficiency_report(
         selected_edges,
         metadata_by_topic,
@@ -1815,6 +2128,8 @@ def main() -> None:
         load_cached_cloud,
         cloud_cache,
         workflow_plan["scene_sufficiency"],
+        record_to_scene=record_to_scene,
+        edge_transforms=calibrated_edge_transforms,
     )
     scene_sufficiency_report["skipped_relations"] = skipped_precheck
 
@@ -1856,14 +2171,70 @@ def main() -> None:
             sort_keys=False,
         )
 
+    all_edge_runs = list(edge_results)
+    for skipped in skipped_edges:
+        if "candidate_method_summaries" in skipped:
+            all_edge_runs.append(
+                {
+                    **skipped,
+                    "method_summaries": skipped["candidate_method_summaries"],
+                }
+            )
+    visuals_dir = output_dir / "visuals"
+    visuals_dir.mkdir(parents=True, exist_ok=True)
+    scene_and_method_reports = build_scene_and_method_reports(
+        edge_results=edge_results,
+        all_edge_runs=all_edge_runs,
+        target_topic=target_topic,
+        normal_mode=args.normal_mode,
+        scenes=scenes,
+        metadata_by_topic=metadata_by_topic,
+        sync_threshold_ns=sync_threshold_ns,
+        cloud_cache=cloud_cache,
+        load_cloud=load_cached_cloud,
+        bev_dir=visuals_dir,
+        primary_method=2 if 2 in args.methods else args.methods[0],
+    )
+    scene_comparison_report = scene_and_method_reports["scene_comparison"]
+    method_comparison_report = scene_and_method_reports["method_comparison"]
+    with open(diagnostics_dir / "scene_comparison.yaml", "w", encoding="utf-8") as file:
+        yaml.safe_dump(scene_comparison_report, file, sort_keys=False)
+    with open(
+        diagnostics_dir / "method_comparison.yaml", "w", encoding="utf-8"
+    ) as file:
+        yaml.safe_dump(method_comparison_report, file, sort_keys=False)
+    scene_comparison_csv = write_table_csv(
+        diagnostics_dir / "scene_comparison.csv",
+        [
+            {
+                "scene_id": row["scene_id"],
+                "status": row["status"],
+                "min_non_ground_matches": row["min_non_ground_matches"],
+                "primary_loop_translation_m": row["primary_loop_translation_m"],
+                "primary_loop_rotation_deg": row["primary_loop_rotation_deg"],
+                "weak_edges": ",".join(row["weak_edges"]),
+                "recapture_advice": row["recapture_advice"],
+                "rig_bev_image": row["rig_bev_image"],
+            }
+            for row in scene_comparison_report["scenes"]
+        ],
+    )
+    method_comparison_csv = write_table_csv(
+        diagnostics_dir / "method_comparison.csv",
+        method_comparison_report["methods"],
+    )
+
     calibration_report = {
         "record_files": record_files,
         "target_topic": target_topic,
         "target_frame": target_frame,
         "workflow": workflow_plan,
+        "initial_sources": init_sources,
         "edge_results": edge_results,
         "skipped_edges": skipped_edges,
         "scene_sufficiency": scene_sufficiency_report,
+        "scene_comparison": scene_comparison_report,
+        "method_comparison": method_comparison_report,
     }
     with open(diagnostics_dir / "calibration.yaml", "w", encoding="utf-8") as file:
         yaml.safe_dump(calibration_report, file, sort_keys=False)
@@ -1901,6 +2272,10 @@ def main() -> None:
         baseline_topic_transforms,
         extra_metadata=calibrated_extra_metadata,
     )
+    with open(
+        diagnostics_dir / "pairwise_baseline_tf.yaml", "w", encoding="utf-8"
+    ) as file:
+        yaml.safe_dump(tf_output, file, sort_keys=False)
     with open(output_dir / "calibrated_tf.yaml", "w", encoding="utf-8") as file:
         yaml.safe_dump(tf_output, file, sort_keys=False)
 
@@ -1950,6 +2325,9 @@ def main() -> None:
                 sync_threshold_ns,
                 args,
                 cloud_cache=cloud_cache,
+                review_dir=review_dir / "loop_candidates",
+                review_paths=review_paths,
+                review_errors=review_errors,
             )
         else:
             graph_candidate_edges = [
@@ -1991,13 +2369,27 @@ def main() -> None:
             for topic in workflow_plan["selected_topics"]
             if topic in prior_topic_transforms
         }
+        used_auto_init = any(
+            src in {"auto_bev_multiscene", "auto_bev_recovered"}
+            for src in init_sources.values()
+        )
+        effective_prior_t_weight = (
+            min(float(args.loop_prior_translation_weight), 0.05)
+            if used_auto_init
+            else float(args.loop_prior_translation_weight)
+        )
+        effective_prior_r_weight = (
+            min(float(args.loop_prior_rotation_weight), 0.2)
+            if used_auto_init
+            else float(args.loop_prior_rotation_weight)
+        )
         loop_result = optimize_loop_closure(
             target_topic,
             initial_topic_transforms,
             graph_selection["graph_edges"],
             prior_topic_transforms=prior_topic_transforms,
-            prior_translation_weight=float(args.loop_prior_translation_weight),
-            prior_rotation_weight=float(args.loop_prior_rotation_weight),
+            prior_translation_weight=effective_prior_t_weight,
+            prior_rotation_weight=effective_prior_r_weight,
         )
         loop_closure_report = {
             "enabled": True,
@@ -2151,9 +2543,18 @@ def main() -> None:
                 extra_metadata=extra_metadata,
             )
             with open(
-                output_dir / "loop_closed_tf.yaml", "w", encoding="utf-8"
+                diagnostics_dir / "loop_closed_tf.yaml", "w", encoding="utf-8"
             ) as file:
                 yaml.safe_dump(loop_closed_tf_output, file, sort_keys=False)
+            with open(output_dir / "calibrated_tf.yaml", "w", encoding="utf-8") as file:
+                yaml.safe_dump(loop_closed_tf_output, file, sort_keys=False)
+            calibrated_files = write_topic_transform_files(
+                calibrated_dir,
+                target_frame,
+                topic_infos,
+                loop_closed_topic_transforms,
+                extra_metadata=extra_metadata,
+            )
             loop_closed_files = write_topic_transform_files(
                 loop_closed_dir,
                 target_frame,
@@ -2166,6 +2567,87 @@ def main() -> None:
 
         with open(diagnostics_dir / "loop_closure.yaml", "w", encoding="utf-8") as file:
             yaml.safe_dump(loop_closure_report, file, sort_keys=False)
+
+    final_bev_image = None
+    if reference_target_meta is not None and final_topic_transforms:
+        # Prefer a healthy scene timestamp for final visual evaluation & BEV overview
+        healthy_scene_ids = {
+            r["scene_id"]
+            for r in scene_comparison_report.get("scenes", [])
+            if r.get("status") == "healthy"
+        }
+        if healthy_scene_ids:
+            healthy_target_metas = [
+                m
+                for m in metadata_by_topic.get(target_topic, [])
+                if record_to_scene.get(getattr(m, "record_path", ""), "")
+                in healthy_scene_ids
+            ]
+            if healthy_target_metas:
+                reference_target_meta = healthy_target_metas[
+                    len(healthy_target_metas) // 2
+                ]
+
+        final_snapshot = build_aligned_snapshot(
+            target_topic=target_topic,
+            reference_target_meta=reference_target_meta,
+            topic_transforms=final_topic_transforms,
+            metadata_by_topic=metadata_by_topic,
+            sync_threshold_ns=max(sync_threshold_ns, int(50e6)),
+            cloud_cache=cloud_cache,
+            load_cloud=load_cached_cloud,
+        )
+        from lidar2lidar.bev_diagnostics import render_scene_rig_bev
+
+        sensor_clouds_np = {
+            (item["topic"].split("/")[-2] if "/" in item["topic"] else item["topic"]): (
+                np.asarray(
+                    load_cached_cloud(
+                        min(
+                            metadata_by_topic[item["topic"]],
+                            key=lambda m: abs(
+                                int(m.timestamp_ns) - int(item["timestamp_ns"])
+                            ),
+                        ),
+                        cloud_cache,
+                    ).points,
+                    dtype=np.float64,
+                )
+            )
+            for item in final_snapshot["aligned_clouds"]
+            if metadata_by_topic.get(item["topic"])
+        }
+        transforms_short = {
+            (t.split("/")[-2] if "/" in t else t): T
+            for t, T in final_topic_transforms.items()
+        }
+        if len(sensor_clouds_np) >= 2:
+            final_bev_path = visuals_dir / "final_calibrated_rig_bev.png"
+            opt_c = (
+                loop_closure_report.get("optimized_consistency")
+                if loop_closure_report
+                else None
+            )
+            final_loop_tup = (
+                (
+                    opt_c["translation_residual_m"]["max"],
+                    opt_c["rotation_residual_deg"]["max"],
+                )
+                if opt_c
+                else None
+            )
+            target_short = (
+                target_topic.split("/")[-2] if "/" in target_topic else target_topic
+            )
+            render_scene_rig_bev(
+                "Final Calibrated Result",
+                sensor_clouds_np,
+                transforms_short,
+                target_short,
+                final_bev_path,
+                loop_error=final_loop_tup,
+            )
+            final_bev_image = str(final_bev_path)
 
     if (
         should_render_visuals
@@ -2186,7 +2668,7 @@ def main() -> None:
             downsample_voxel_size=float(visual_config["downsample_voxel_size"]),
             plane_distance_threshold=float(visual_config["plane_distance_threshold"]),
             max_planes=int(visual_config["max_planes"]),
-            min_plane_points=int(visual_config["min_plane_points"]),
+            min_plane_points=min(int(visual_config["min_plane_points"]), 250),
             corner_angle_tolerance_deg=float(
                 visual_config["corner_angle_tolerance_deg"]
             ),
@@ -2206,25 +2688,33 @@ def main() -> None:
                 cloud_cache=cloud_cache,
                 load_cloud=load_cached_cloud,
             )
-            baseline_colored_summary = save_snapshot_clouds(
-                baseline_snapshot,
-                plain_output_path=(
-                    str(diagnostics_dir / "merged_cloud.pcd")
-                    if args.save_merged_pcd
-                    else None
-                ),
-                colored_output_path=str(
-                    diagnostics_dir / "merged_cloud_baseline_colored.ply"
-                ),
+            baseline_colored_summary = (
+                save_snapshot_clouds(
+                    baseline_snapshot,
+                    plain_output_path=(
+                        str(diagnostics_dir / "merged_cloud.pcd")
+                        if args.save_merged_pcd
+                        else None
+                    ),
+                    colored_output_path=str(
+                        diagnostics_dir / "merged_cloud_baseline_colored.ply"
+                    ),
+                )
+                if save_heavy_debug
+                else None
             )
-            loop_closed_merged_summary = save_snapshot_clouds(
-                loop_snapshot,
-                plain_output_path=str(
-                    diagnostics_dir / "merged_cloud_loop_closure.pcd"
-                ),
-                colored_output_path=str(
-                    diagnostics_dir / "merged_cloud_loop_closure_colored.ply"
-                ),
+            loop_closed_merged_summary = (
+                save_snapshot_clouds(
+                    loop_snapshot,
+                    plain_output_path=str(
+                        diagnostics_dir / "merged_cloud_loop_closure.pcd"
+                    ),
+                    colored_output_path=str(
+                        diagnostics_dir / "merged_cloud_loop_closure_colored.ply"
+                    ),
+                )
+                if save_heavy_debug
+                else None
             )
             visual_evaluation_report = {
                 "baseline_pairwise": {
@@ -2242,7 +2732,9 @@ def main() -> None:
                             visual_config["plane_distance_threshold"]
                         ),
                         max_planes=int(visual_config["max_planes"]),
-                        min_plane_points=int(visual_config["min_plane_points"]),
+                        min_plane_points=min(
+                            int(visual_config["min_plane_points"]), 250
+                        ),
                         corner_angle_tolerance_deg=float(
                             visual_config["corner_angle_tolerance_deg"]
                         ),
@@ -2257,18 +2749,22 @@ def main() -> None:
             merged_summary = baseline_colored_summary
             loop_closure_report["visual_evaluation_available"] = True
         else:
-            merged_summary = save_snapshot_clouds(
-                baseline_snapshot,
-                plain_output_path=(
-                    str(diagnostics_dir / "merged_cloud.pcd")
-                    if args.save_merged_pcd or visual_config["save_merged_clouds"]
-                    else None
-                ),
-                colored_output_path=(
-                    str(diagnostics_dir / "merged_cloud_solution_colored.ply")
-                    if visual_config["enabled"]
-                    else None
-                ),
+            merged_summary = (
+                save_snapshot_clouds(
+                    baseline_snapshot,
+                    plain_output_path=(
+                        str(diagnostics_dir / "merged_cloud.pcd")
+                        if args.save_merged_pcd
+                        else None
+                    ),
+                    colored_output_path=(
+                        str(diagnostics_dir / "merged_cloud_solution_colored.ply")
+                        if save_heavy_debug
+                        else None
+                    ),
+                )
+                if save_heavy_debug
+                else None
             )
             visual_evaluation_report = {
                 "final_solution": {
@@ -2300,14 +2796,16 @@ def main() -> None:
     repeatability_translation_p95 = [
         edge_result["repeatability"]["translation_to_reference_m"]["p95"]
         for edge_result in edge_results
-        if edge_result.get("repeatability")
+        if bool(edge_result.get("use_for_solution", True))
+        and edge_result.get("repeatability")
         and edge_result["repeatability"]["translation_to_reference_m"]["p95"]
         is not None
     ]
     repeatability_rotation_p95 = [
         edge_result["repeatability"]["rotation_to_reference_deg"]["p95"]
         for edge_result in edge_results
-        if edge_result.get("repeatability")
+        if bool(edge_result.get("use_for_solution", True))
+        and edge_result.get("repeatability")
         and edge_result["repeatability"]["rotation_to_reference_deg"]["p95"] is not None
     ]
     metrics_output["workflow"] = workflow_plan
@@ -2421,12 +2919,20 @@ def main() -> None:
             corner_p95 = visual_target["wall_metrics"]["corner_metrics"][
                 "corner_spread_radius_m"
             ]["p95"]
-            slice_scores = [
-                metric["sharpness_score"]
-                for metric in visual_target["wall_metrics"]["slice_metrics"].values()
-                if metric["sharpness_score"] is not None
-            ]
-            min_slice_score = min(slice_scores) if slice_scores else None
+            wall_slice_score = visual_target["wall_metrics"].get(
+                "wall_slice_sharpness_score"
+            )
+            if wall_slice_score is not None:
+                min_slice_score = wall_slice_score
+            else:
+                slice_scores = [
+                    metric["sharpness_score"]
+                    for axis, metric in visual_target["wall_metrics"][
+                        "slice_metrics"
+                    ].items()
+                    if axis != "xy" and metric["sharpness_score"] is not None
+                ]
+                min_slice_score = min(slice_scores) if slice_scores else None
             visual_status = "pass"
             if wall_p95 is not None and wall_p95 > float(
                 workflow_plan["visualization"]["max_wall_double_edge_m"]
@@ -2504,7 +3010,34 @@ def main() -> None:
         str(diagnostics_dir / "visual_evaluation.yaml"),
         table_artifacts["edge_metrics_csv"],
         table_artifacts["skipped_edges_csv"],
+        str(diagnostics_dir / "scene_comparison.yaml"),
+        scene_comparison_csv,
+        str(diagnostics_dir / "method_comparison.yaml"),
+        method_comparison_csv,
     ]
+    if scene_comparison_report.get("scenes_comparison_bev"):
+        visual_layers.append(scene_comparison_report["scenes_comparison_bev"])
+    if method_comparison_report.get("methods_comparison_image"):
+        visual_layers.append(method_comparison_report["methods_comparison_image"])
+    for row in scene_comparison_report["scenes"]:
+        if row.get("rig_bev_image"):
+            visual_layers.append(row["rig_bev_image"])
+    if final_bev_image is not None:
+        visual_layers.append(final_bev_image)
+    if save_heavy_debug and (review_paths or review_errors):
+        review_index = diagnostics_dir / "pair_review_index.yaml"
+        with review_index.open("w", encoding="utf-8") as file:
+            yaml.safe_dump(
+                {
+                    "current_run": str(review_dir.resolve()),
+                    "comparisons": review_paths,
+                    "failed_to_write": review_errors,
+                },
+                file,
+                sort_keys=False,
+            )
+        visual_layers.append(str(review_index))
+        visual_layers.extend(review_paths)
     if merged_summary is not None:
         visual_layers.append(str(merged_summary))
     if loop_closed_merged_summary is not None:
@@ -2520,10 +3053,14 @@ def main() -> None:
             "detail_metrics": [
                 str(output_dir / "metrics.yaml"),
                 str(diagnostics_dir / "scene_sufficiency.yaml"),
+                str(diagnostics_dir / "scene_comparison.yaml"),
+                str(diagnostics_dir / "method_comparison.yaml"),
                 str(diagnostics_dir / "calibration.yaml"),
                 str(diagnostics_dir / "loop_closure.yaml"),
                 table_artifacts["edge_metrics_csv"],
                 table_artifacts["skipped_edges_csv"],
+                scene_comparison_csv,
+                method_comparison_csv,
             ],
             "visual_review": visual_layers,
         },
@@ -2542,6 +3079,44 @@ def main() -> None:
     metrics_output["artifacts"].update(acceptance_artifacts)
     metrics_output["artifacts"].update(table_artifacts)
     metrics_output["artifacts"].update(paradigm_artifacts)
+    metrics_output["artifacts"]["scene_comparison_yaml"] = str(
+        diagnostics_dir / "scene_comparison.yaml"
+    )
+    metrics_output["artifacts"]["scene_comparison_csv"] = scene_comparison_csv
+    metrics_output["artifacts"]["method_comparison_yaml"] = str(
+        diagnostics_dir / "method_comparison.yaml"
+    )
+    metrics_output["artifacts"]["method_comparison_csv"] = method_comparison_csv
+    metrics_output["artifacts"]["scenes_comparison_bev"] = scene_comparison_report.get(
+        "scenes_comparison_bev"
+    )
+    metrics_output["artifacts"]["methods_comparison_image"] = (
+        method_comparison_report.get("methods_comparison_image")
+    )
+    metrics_output["summary"]["scene_count"] = scene_comparison_report["scene_count"]
+    metrics_output["summary"]["healthy_scene_count"] = scene_comparison_report[
+        "healthy_scene_count"
+    ]
+    metrics_output["artifacts"]["loop_closed_tf"] = (
+        str(diagnostics_dir / "loop_closed_tf.yaml")
+        if loop_closed_tf_output is not None
+        else None
+    )
+    customer_yaml_path, summary_md_path = write_customer_summary_and_markdown(
+        output_dir=output_dir,
+        target_topic=target_topic,
+        target_frame=target_frame,
+        topic_infos=topic_infos,
+        final_topic_transforms=final_topic_transforms,
+        metrics_output=metrics_output,
+        scene_comparison=scene_comparison_report,
+        method_comparison=method_comparison_report,
+        loop_closure_report=loop_closure_report,
+        final_bev_image=final_bev_image,
+    )
+    metrics_output["artifacts"]["customer_summary"] = str(customer_yaml_path)
+    metrics_output["artifacts"]["summary_md"] = str(summary_md_path)
+    metrics_output["artifacts"]["final_rig_bev"] = final_bev_image
     with open(output_dir / "metrics.yaml", "w", encoding="utf-8") as file:
         yaml.safe_dump(metrics_output, file, sort_keys=False)
 
@@ -2576,6 +3151,16 @@ def main() -> None:
                 "workflow": str(diagnostics_dir / "workflow.yaml"),
                 "calibration": str(diagnostics_dir / "calibration.yaml"),
                 "scene_sufficiency": str(diagnostics_dir / "scene_sufficiency.yaml"),
+                "scene_comparison": str(diagnostics_dir / "scene_comparison.yaml"),
+                "scene_comparison_csv": scene_comparison_csv,
+                "method_comparison": str(diagnostics_dir / "method_comparison.yaml"),
+                "method_comparison_csv": method_comparison_csv,
+                "scenes_comparison_bev": scene_comparison_report.get(
+                    "scenes_comparison_bev"
+                ),
+                "methods_comparison_image": method_comparison_report.get(
+                    "methods_comparison_image"
+                ),
                 "manifest": str(diagnostics_dir / "manifest.yaml"),
                 "loop_closure": (
                     str(diagnostics_dir / "loop_closure.yaml")
@@ -2619,6 +3204,7 @@ def main() -> None:
             root_analysis["missing_transform_frames_to_target"],
         )
     logging.info("Artifacts written to %s", output_dir)
+    print("\n" + summary_md_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

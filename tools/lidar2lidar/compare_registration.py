@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import inspect
 import json
@@ -15,11 +14,14 @@ from pathlib import Path
 import numpy as np
 import open3d as o3d
 import scipy
-from scipy.spatial import cKDTree
-from scipy.spatial.transform import Rotation
 
 from lidar2lidar.extrinsic_io import load_extrinsics_file
 from lidar2lidar.lidar2lidar import calibrate_lidar_extrinsic
+from lidar2lidar.review import evaluate as _evaluate
+from lidar2lidar.review import plot_overlays as _plot
+from lidar2lidar.review import stage_collector as _stage_collector
+from lidar2lidar.review import transform_delta as _delta
+from lidar2lidar.review import write_cloud as _write_cloud
 
 METHODS = {
     "plane_legacy": (1, "legacy"),
@@ -27,7 +29,9 @@ METHODS = {
     "gicp_legacy": (2, "legacy"),
     "gicp_robust": (2, "robust"),
     "point_to_point": (3, "robust"),
+    "semantic_xyz": (4, "robust"),
 }
+DEFAULT_METHODS = ("gicp_robust", "point_to_point", "plane_robust", "semantic_xyz")
 
 
 def _file_metadata(path):
@@ -65,125 +69,6 @@ def _cloud(points):
     return cloud
 
 
-def _delta(a, b):
-    return {
-        "translation_m": float(np.linalg.norm(a[:3, 3] - b[:3, 3])),
-        "rotation_deg": float(
-            np.degrees(Rotation.from_matrix(a[:3, :3].T @ b[:3, :3]).magnitude())
-        ),
-    }
-
-
-def _evaluate(source, target, transform, distance):
-    result = o3d.pipelines.registration.evaluate_registration(
-        source, target, distance, transform
-    )
-    count = len(result.correspondence_set)
-    return {
-        "source_points": len(source.points),
-        "target_points": len(target.points),
-        "matched": count,
-        "fitness": float(result.fitness),
-        "inlier_rmse_m": float(result.inlier_rmse) if count else None,
-    }
-
-
-def _stage_collector(initial, stages):
-    def collect(index, voxel, distance, source, target, before, result):
-        source_points = np.asarray(source.points)
-        target_points = np.asarray(target.points)
-        aligned = source_points @ before[:3, :3].T + before[:3, 3]
-        tree = cKDTree(target_points)
-        nearest_distance, indices = tree.query(aligned)
-        matched = indices[nearest_distance <= distance]
-        neighborhoods = {}
-        for label, radius in (("legacy_radius", voxel * 2), ("radius_0_5m", 0.5)):
-            if len(matched):
-                counts = tree.query_ball_point(
-                    target_points[matched], radius, return_length=True
-                )
-                neighborhoods[label] = {
-                    "radius_m": radius,
-                    "under_3_fraction": float(np.mean(counts < 3)),
-                    "under_5_fraction": float(np.mean(counts < 5)),
-                }
-            else:
-                neighborhoods[label] = {
-                    "radius_m": radius,
-                    "under_3_fraction": None,
-                    "under_5_fraction": None,
-                }
-        transform = np.asarray(result.transformation).copy()
-        count = len(result.correspondence_set)
-        stages.append(
-            {
-                "stage": index,
-                "voxel_m": voxel,
-                "correspondence_distance_m": distance,
-                "source_points": len(source_points),
-                "target_points": len(target_points),
-                "seed_matches": len(matched),
-                "target_neighbors_at_seed": neighborhoods,
-                "fitness": float(result.fitness),
-                "inlier_rmse_m": float(result.inlier_rmse) if count else None,
-                "correspondences": count,
-                "before_transform": before.tolist(),
-                "transform": transform.tolist(),
-                "delta_from_initial": _delta(transform, initial),
-            }
-        )
-
-    return collect
-
-
-def _write_cloud(source, target, transform, path):
-    source = copy.deepcopy(source)
-    target = copy.deepcopy(target)
-    source.transform(transform)
-    source.paint_uniform_color([0.95, 0.25, 0.12])
-    target.paint_uniform_color([0.1, 0.55, 0.95])
-    if not o3d.io.write_point_cloud(str(path), source + target):
-        raise RuntimeError(f"Could not write {path}")
-
-
-def _plot(source, target, transforms, path, xy_limit):
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    source = np.asarray(source.points)
-    target = np.asarray(target.points)
-    transformed = {
-        name: source @ transform[:3, :3].T + transform[:3, 3]
-        for name, transform in transforms.items()
-    }
-    all_points = np.concatenate([target, *transformed.values()])
-    limits = [
-        (float(np.min(all_points[:, axis])), float(np.max(all_points[:, axis])))
-        for axis in range(3)
-    ]
-    if xy_limit is not None:
-        limits[0] = limits[1] = (-xy_limit, xy_limit)
-    fig, axes = plt.subplots(
-        len(transforms), 2, figsize=(12, 4 * len(transforms)), squeeze=False
-    )
-    for row, (name, points) in enumerate(transformed.items()):
-        for col, (a, b, label) in enumerate(((0, 1, "XY"), (0, 2, "XZ"))):
-            ax = axes[row, col]
-            ax.scatter(target[:, a], target[:, b], s=0.3, c="tab:blue", alpha=0.5)
-            ax.scatter(points[:, a], points[:, b], s=0.3, c="tab:orange", alpha=0.5)
-            ax.set_title(f"{name} {label}")
-            ax.set_xlim(limits[a])
-            ax.set_ylim(limits[b])
-            ax.set_aspect("equal", adjustable="box")
-            ax.grid(alpha=0.2)
-    fig.suptitle("Target blue; transformed source orange. Shared axis limits.")
-    fig.tight_layout(rect=(0, 0, 1, 0.975))
-    fig.savefig(path, dpi=140)
-    plt.close(fig)
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pair-npz", help="NPZ with source and target Nx3 arrays.")
@@ -206,7 +91,7 @@ def main(argv=None):
         help="Crop plots to +/- this distance in X and Y (PLY remains uncropped).",
     )
     parser.add_argument(
-        "--methods", nargs="+", choices=list(METHODS), default=list(METHODS)
+        "--methods", nargs="+", choices=list(METHODS), default=list(DEFAULT_METHODS)
     )
     args = parser.parse_args(argv)
     if bool(args.pair_npz) == bool(args.source_pcd or args.target_pcd):
@@ -247,11 +132,17 @@ def main(argv=None):
         "remove_ground": False,
         "remove_walls": False,
     }
+    np.savez_compressed(
+        output / "pair.npz",
+        source=np.asarray(source.points),
+        target=np.asarray(target.points),
+    )
     source_eval = source.voxel_down_sample(args.evaluation_voxel)
     target_eval = target.voxel_down_sample(args.evaluation_voxel)
     results = {
         "source": args.pair_npz or args.source_pcd,
         "target": args.pair_npz or args.target_pcd,
+        "pair_file": "pair.npz",
         "initial_transform_file": args.initial_transform,
         "convention": "p_target = T_target_source @ p_source",
         "initial_transform": initial.tolist(),

@@ -12,12 +12,9 @@ each calibration module.
 
 ## 1. Shared review order
 
-When a run writes `customer_summary.yaml` (currently camera intrinsic and
-native GRIL), open it first for the concise verdict and next action. Other
-modules may not produce this file; use their module-specific artifacts below.
+When `customer_summary.yaml` is present (`camera`, `lidar2lidar`, and native GRIL), open it (or `summary.md` for `lidar2lidar`) first for the concise verdict, extrinsics, and next action. Other modules may not produce this file; use their module-specific artifacts below.
 
-For modules that emit the shared review artifacts (`camera2camera`,
-`lidar2camera`, and `lidar2lidar`), use this review order:
+For detailed developer review (`camera2camera`, `lidar2camera`, and `lidar2lidar`), use this review order:
 
 1. `diagnostics/standardized_data.yaml`
 2. `diagnostics/data_quality.yaml`
@@ -132,14 +129,11 @@ Primary signals:
 
 Read in this order:
 
-1. `diagnostics/standardized_data.yaml`
-2. `diagnostics/data_quality.yaml`
-3. `diagnostics/workflow.yaml`
-4. `diagnostics/scene_sufficiency.yaml`
-5. `metrics.yaml`
-6. `diagnostics/acceptance_report.yaml`
-7. `diagnostics/visual_evaluation.yaml`
-8. colored merged clouds
+1. `customer_summary.yaml` and `summary.md` for the concise verdict, extrinsics, per-scene recapture advice, and visual paths
+2. `visuals/final_calibrated_rig_bev.png` and `visuals/scenes_comparison_bev.png` for zoomed wall/corner BEV verification
+3. `metrics.yaml` and `diagnostics/acceptance_report.yaml`
+4. `diagnostics/scene_comparison.yaml` and `diagnostics/loop_closure.yaml`
+5. `diagnostics/pair_reviews/` and colored merged clouds when `--save-debug` or `--compare-methods` was enabled
 
 Primary signals:
 

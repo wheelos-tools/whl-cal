@@ -25,6 +25,8 @@ import open3d as o3d
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation as R
 
+from lidar2lidar.lie import se3_log6
+
 
 def transform_delta_components(
     reference_transform: np.ndarray,
@@ -249,10 +251,10 @@ def compose_topic_transforms(
         source_topic = edge_result["source_topic"]
         relation_target = edge_result["target_topic"]
         transform = np.asarray(edge_result["best_run"]["transformation"], dtype=float)
-        adjacency[source_topic].append((relation_target, transform, edge_result))
-        adjacency[relation_target].append(
-            (source_topic, np.linalg.inv(transform), edge_result)
+        adjacency[source_topic].append(
+            (relation_target, np.linalg.inv(transform), edge_result)
         )
+        adjacency[relation_target].append((source_topic, transform, edge_result))
         topics.add(source_topic)
         topics.add(relation_target)
 
@@ -275,7 +277,9 @@ def compose_topic_transforms(
             ]
             stack.append(next_topic)
 
-    unresolved_topics = sorted(topic for topic in topics if topic not in topic_transforms)
+    unresolved_topics = sorted(
+        topic for topic in topics if topic not in topic_transforms
+    )
 
     component_topics = set(topics)
     connected_components = []
@@ -361,7 +365,9 @@ def build_prior_topic_transforms(
             sources[topic] = "tf_graph"
             continue
         if fallback_topic_transforms is not None and topic in fallback_topic_transforms:
-            transforms[topic] = np.asarray(fallback_topic_transforms[topic], dtype=float)
+            transforms[topic] = np.asarray(
+                fallback_topic_transforms[topic], dtype=float
+            )
             sources[topic] = "baseline_or_identity_fallback"
             continue
         transforms[topic] = np.eye(4, dtype=float)
@@ -474,10 +480,26 @@ def optimize_loop_closure(
             topic_transforms[topic] = _pose_vector_to_matrix(vector[start : start + 6])
         return topic_transforms
 
+    edge_whiteners: list[np.ndarray | None] = []
+    for edge_result in graph_edges:
+        info_dict = edge_result.get("best_run", {}).get("information_matrix", {})
+        aniso = info_dict.get("anisotropic_matrix")
+        if aniso is not None:
+            H = np.asarray(aniso, dtype=float)
+            H = 0.5 * (H + H.T)
+            t_scale = max(float(np.mean(np.diag(H)[3:6])), 1e-6)
+            H_norm = H / t_scale
+            eigvals, eigvecs = np.linalg.eigh(H_norm)
+            sqrt_e = np.sqrt(np.maximum(eigvals, 1e-4))
+            edge_weight = np.sqrt(max(_edge_quality_scalar(edge_result), 1e-3))
+            edge_whiteners.append(edge_weight * (eigvecs @ np.diag(sqrt_e) @ eigvecs.T))
+        else:
+            edge_whiteners.append(None)
+
     def residuals(vector: np.ndarray) -> np.ndarray:
         topic_transforms = unpack(vector)
         residual_chunks = []
-        for edge_result in graph_edges:
+        for edge_result, whitener in zip(graph_edges, edge_whiteners):
             measurement = np.asarray(
                 edge_result["best_run"]["transformation"],
                 dtype=float,
@@ -487,6 +509,10 @@ def optimize_loop_closure(
                 edge_result["source_topic"],
                 edge_result["target_topic"],
             )
+            if whitener is not None:
+                xi_err = se3_log6(np.linalg.inv(measurement) @ predicted)
+                residual_chunks.append(whitener @ xi_err)
+                continue
             delta = predicted @ np.linalg.inv(measurement)
             weight = np.sqrt(max(_edge_quality_scalar(edge_result), 1e-3))
             rotation_residual = R.from_matrix(delta[:3, :3]).as_rotvec() * float(
@@ -507,7 +533,9 @@ def optimize_loop_closure(
                 prior_transform = prior_topic_transforms.get(topic)
                 if prior_transform is None:
                     continue
-                delta_to_prior = topic_transforms[topic] @ np.linalg.inv(prior_transform)
+                delta_to_prior = topic_transforms[topic] @ np.linalg.inv(
+                    prior_transform
+                )
                 residual_chunks.append(
                     np.concatenate(
                         [
@@ -714,7 +742,9 @@ def compute_visual_plane_metrics(
             point, *_ = np.linalg.lstsq(system, rhs, rcond=None)
         return point, direction
 
-    def point_line_distance(points: np.ndarray, point: np.ndarray, direction: np.ndarray) -> np.ndarray:
+    def point_line_distance(
+        points: np.ndarray, point: np.ndarray, direction: np.ndarray
+    ) -> np.ndarray:
         vectors = points - point
         projected = np.outer(vectors @ direction, direction)
         return np.linalg.norm(vectors - projected, axis=1)
@@ -737,7 +767,9 @@ def compute_visual_plane_metrics(
                 "sharpness_score": None,
             }
         coord_min = float(np.min(coord_a))
-        bin_indices = np.floor((coord_a - coord_min) / float(slice_bin_size_m)).astype(int)
+        bin_indices = np.floor((coord_a - coord_min) / float(slice_bin_size_m)).astype(
+            int
+        )
         spans = []
         for bin_index in np.unique(bin_indices):
             mask = bin_indices == bin_index
@@ -860,7 +892,9 @@ def compute_visual_plane_metrics(
         for index_b in range(index_a + 1, len(wall_geometry)):
             plane_a = wall_geometry[index_a]
             plane_b = wall_geometry[index_b]
-            cosine = float(np.clip(np.dot(plane_a["normal"], plane_b["normal"]), -1.0, 1.0))
+            cosine = float(
+                np.clip(np.dot(plane_a["normal"], plane_b["normal"]), -1.0, 1.0)
+            )
             angle_deg = float(np.degrees(np.arccos(abs(cosine))))
             if abs(angle_deg - 90.0) > float(corner_angle_tolerance_deg):
                 continue
@@ -875,9 +909,8 @@ def compute_visual_plane_metrics(
             line_point, line_direction = line
             distances_a = np.abs(merged_points @ plane_a["normal"] + plane_a["offset"])
             distances_b = np.abs(merged_points @ plane_b["normal"] + plane_b["offset"])
-            support_mask = (
-                (distances_a <= float(corner_distance_threshold_m))
-                & (distances_b <= float(corner_distance_threshold_m))
+            support_mask = (distances_a <= float(corner_distance_threshold_m)) & (
+                distances_b <= float(corner_distance_threshold_m)
             )
             if int(np.sum(support_mask)) < int(min_slice_points):
                 continue
@@ -897,6 +930,35 @@ def compute_visual_plane_metrics(
                 }
             )
     corner_spreads = [record["spread_radius_p95_m"] for record in corner_records]
+    wall_slice_thicknesses: list[float] = []
+    for plane in wall_geometry:
+        n_vec = plane["normal"]
+        offset = plane["offset"]
+        pts = plane["points"]
+        if len(pts) < 12:
+            continue
+        tang = np.array([-n_vec[1], n_vec[0], 0.0], dtype=float)
+        t_norm = float(np.linalg.norm(tang))
+        if t_norm < 1e-6:
+            continue
+        tang /= t_norm
+        u_coord = pts @ tang
+        s_dist = pts @ n_vec + offset
+        bins = np.floor((u_coord - float(np.min(u_coord))) / 0.5).astype(int)
+        for b in np.unique(bins):
+            m = bins == b
+            if int(np.sum(m)) >= 8:
+                wall_slice_thicknesses.append(
+                    float(
+                        np.percentile(s_dist[m], 97.5) - np.percentile(s_dist[m], 2.5)
+                    )
+                )
+    wall_slice_summary = summarize_metric(wall_slice_thicknesses)
+    wall_slice_sharpness_score = (
+        float(1.0 / (wall_slice_summary["mean"] + 1e-6))
+        if wall_slice_summary["mean"] is not None
+        else None
+    )
     slice_metrics = {
         "xy": compute_slice_metric(merged_points, 0, 1),
         "xz": compute_slice_metric(merged_points, 0, 2),
@@ -908,6 +970,7 @@ def compute_visual_plane_metrics(
         "wall_planes": wall_planes,
         "wall_signed_span_p95_m": summarize_metric(thickness_values),
         "wall_double_edge_separation_m": summarize_metric(thickness_values),
+        "wall_slice_sharpness_score": wall_slice_sharpness_score,
         "sensor_offset_spread_m": summarize_metric(spread_values),
         "corner_metrics": {
             "corner_pair_count": len(corner_records),

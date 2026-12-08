@@ -494,6 +494,8 @@ def calibrate_lidar_extrinsic(
     preprocessing_cache: dict | None = None,
     normal_mode: str = "robust",
     stage_callback=None,
+    coarse_mode: str = "auto",
+    auto_coarse_fallback: bool = False,
 ):
     """Calibrate lidar extrinsic parameters using point cloud registration.
 
@@ -503,6 +505,10 @@ def calibrate_lidar_extrinsic(
         is_draw_registration (bool): Whether to visualize results.
         normal_mode (str): ``robust`` or ``legacy`` normal handling in ICP.
         stage_callback: Optional observer of each ICP stage; unused by Semantic.
+        coarse_mode (str): Coarse initializer when initial_transform is None
+            (``auto``, ``bev``, or ``fpfh``).
+        auto_coarse_fallback (bool): If True and initial_transform has weak
+            non-ground overlap, attempt bounded 4-DoF BEV coarse recovery.
 
     Returns:
         tuple[
@@ -518,9 +524,11 @@ def calibrate_lidar_extrinsic(
         raise ValueError(f"Unsupported registration method: {method!r}")
     if normal_mode not in {"legacy", "robust"}:
         raise ValueError(f"Unsupported normal mode: {normal_mode!r}")
+    if coarse_mode not in {"auto", "bev", "fpfh"}:
+        raise ValueError(f"Unsupported coarse mode: {coarse_mode!r}")
     if preprocessing_params is None:
         preprocessing_params = {
-            "voxel_size": 0.04,
+            "voxel_size": 0.16,
             "nb_neighbors": 20,
             "std_ratio": 2.0,
             "plane_dist_thresh": 0.05,
@@ -530,6 +538,7 @@ def calibrate_lidar_extrinsic(
         }
     else:
         preprocessing_params = dict(preprocessing_params)
+        preprocessing_params.setdefault("voxel_size", 0.16)
         preprocessing_params.setdefault("remove_ground", False)
         preprocessing_params.setdefault("remove_walls", False)
         preprocessing_params.setdefault("ground_normal_threshold", 0.9)
@@ -538,42 +547,55 @@ def calibrate_lidar_extrinsic(
 
     initial_guess = None
     if initial_transform is None:
-        logging.info("--- Step 1: Point Cloud Preprocessing ---")
-        source_preprocessed = _preprocess_point_cloud_cached(
-            source_cloud, preprocessing_params, preprocessing_cache
-        )
-        target_preprocessed = _preprocess_point_cloud_cached(
-            target_cloud, preprocessing_params, preprocessing_cache
-        )
-        if len(source_preprocessed.points) == 0 or len(target_preprocessed.points) == 0:
-            logging.error("Preprocessed point cloud is empty, calibration failed.")
+        initial_guess_transform = None
+        if coarse_mode in {"auto", "bev"}:
+            from lidar2lidar.coarse_init import coarse_align_bev_pair
+
+            logging.info("--- Step 2/3: Coarse Registration (4-DoF BEV FFT) ---")
+            initial_guess_transform = coarse_align_bev_pair(source_cloud, target_cloud)
+        if initial_guess_transform is None and coarse_mode in {"auto", "fpfh"}:
+            logging.info("--- Step 1: Point Cloud Preprocessing ---")
+            source_preprocessed = _preprocess_point_cloud_cached(
+                source_cloud, preprocessing_params, preprocessing_cache
+            )
+            target_preprocessed = _preprocess_point_cloud_cached(
+                target_cloud, preprocessing_params, preprocessing_cache
+            )
+            if (
+                len(source_preprocessed.points) == 0
+                or len(target_preprocessed.points) == 0
+            ):
+                logging.error("Preprocessed point cloud is empty, calibration failed.")
+                return None, None, None
+            logging.info("--- Step 2: FPFH Feature Extraction ---")
+            source_fpfh = compute_fpfh_features(
+                source_preprocessed, preprocessing_params["voxel_size"]
+            )
+            target_fpfh = compute_fpfh_features(
+                target_preprocessed, preprocessing_params["voxel_size"]
+            )
+            logging.info("--- Step 3: Coarse Registration (FPFH + RANSAC) ---")
+            initial_guess = perform_coarse_registration(
+                source_preprocessed,
+                target_preprocessed,
+                source_fpfh,
+                target_fpfh,
+                preprocessing_params["voxel_size"],
+            )
+            initial_guess_transform = initial_guess.transformation
+
+            logging.info("\n--- Coarse Calibration Metrics ---")
+            logging.info(
+                "Coarse registration matched points: %d",
+                len(initial_guess.correspondence_set),
+            )
+            logging.info("  - Fitness (overlap): %.4f", initial_guess.fitness)
+            logging.info("  - Inlier RMSE: %.4f", initial_guess.inlier_rmse)
+            logging.info("  - Transformation Matrix:\n%s", initial_guess_transform)
+
+        if initial_guess_transform is None:
+            logging.error("Coarse registration failed to produce an initial transform.")
             return None, None, None
-        logging.info("--- Step 2: FPFH Feature Extraction ---")
-        source_fpfh = compute_fpfh_features(
-            source_preprocessed, preprocessing_params["voxel_size"]
-        )
-        target_fpfh = compute_fpfh_features(
-            target_preprocessed, preprocessing_params["voxel_size"]
-        )
-        logging.info("--- Step 3: Coarse Registration (FPFH + RANSAC) ---")
-        initial_guess = perform_coarse_registration(
-            source_preprocessed,
-            target_preprocessed,
-            source_fpfh,
-            target_fpfh,
-            preprocessing_params["voxel_size"],
-        )
-        initial_guess_transform = initial_guess.transformation
-
-        logging.info("\n--- Coarse Calibration Metrics ---")
-        logging.info(
-            "Coarse registration matched points: %d",
-            len(initial_guess.correspondence_set),
-        )
-        logging.info("  - Fitness (overlap): %.4f", initial_guess.fitness)
-        logging.info("  - Inlier RMSE: %.4f", initial_guess.inlier_rmse)
-        logging.info("  - Transformation Matrix:\n%s", initial_guess_transform)
-
         quat, trans = matrix_to_quaternion_and_translation(initial_guess_transform)
         logging.info("  - Rotation (quaternion wxyz): %s", quat)
         logging.info("  - Translation (xyz): %s", trans)
@@ -581,6 +603,39 @@ def calibrate_lidar_extrinsic(
         logging.info("--- Step 2: Skipping FPFH Feature Extraction ---")
         logging.info("--- Step 3: Using Provided Initial Transform ---")
         initial_guess_transform = np.asarray(initial_transform, dtype=float)
+        if auto_coarse_fallback:
+            from lidar2lidar.bev_diagnostics import split_ground_mask
+            from lidar2lidar.coarse_init import coarse_align_bev_pair
+
+            src_ev = source_cloud.voxel_down_sample(0.4)
+            tgt_ev = target_cloud.voxel_down_sample(0.4)
+            sp = np.asarray(src_ev.points)
+            tp = np.asarray(tgt_ev.points)
+            gs = split_ground_mask(sp)
+            gt = split_ground_mask(tp)
+            if np.sum(~gs) >= 20 and np.sum(~gt) >= 20:
+                src_ng = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(sp[~gs]))
+                tgt_ng = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(tp[~gt]))
+            else:
+                src_ng, tgt_ng = src_ev, tgt_ev
+            base_fit = o3d.pipelines.registration.evaluate_registration(
+                src_ng, tgt_ng, 0.7, initial_guess_transform
+            ).fitness
+            if base_fit < 0.30:
+                bev_cand = coarse_align_bev_pair(
+                    source_cloud, target_cloud, initial_guess_transform
+                )
+                if bev_cand is not None:
+                    cand_fit = o3d.pipelines.registration.evaluate_registration(
+                        src_ng, tgt_ng, 0.7, bev_cand
+                    ).fitness
+                    if cand_fit > base_fit + 0.05:
+                        logging.info(
+                            "  - Coarse BEV improved non-ground fit %.3f -> %.3f",
+                            base_fit,
+                            cand_fit,
+                        )
+                        initial_guess_transform = bev_cand
         logging.info("  - Initial transformation matrix:\n%s", initial_guess_transform)
         quat, trans = matrix_to_quaternion_and_translation(initial_guess_transform)
         logging.info("  - Rotation (quaternion wxyz): %s", quat)

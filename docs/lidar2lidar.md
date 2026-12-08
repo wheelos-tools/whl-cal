@@ -20,12 +20,16 @@ P26-04-27
 ## What is implemented
 
 - `lidar2lidar-topics`: inspect available `PointCloud2` topics in Apollo record data
-- `lidar2lidar-auto`: run the automatic multi-LiDAR pipeline from raw record files
-- `lidar2lidar-auto --workflow-yaml <yaml>`: run a workflow-planned pipeline with explicit or TF-derived relations
-- `lidar2lidar-auto --loop-closure`: compare the pairwise star baseline against a graph-consistent rig solution
-- `lidar2lidar-calibrate`: refine one source-target pair manually
+- `lidar2lidar-auto`: run the production multi-scene GICP pipeline (default `voxel_size=0.16 m`, automatic 4-corner perimeter topology, multi-scene SE(3) medoid consensus, anisotropic 6×6 loop closure, and zoomed BEV diagnostics)
+- `lidar2lidar-auto --compare-methods`: compare GICP, point-to-point, point-to-plane, and semantic L2L on identical inputs
+- `lidar2lidar-calibrate`: refine one source-target PCD pair manually
 - `lidar2lidar-extract`: export `PointCloud2` messages to PCD
 - `lidar2lidar-merge`: visualize a merged result
+
+## Output layers
+
+- **Customer deliverables (`<output-dir>/`)**: `customer_summary.yaml`, `summary.md`, final deployed `calibrated_tf.yaml` and `calibrated/*.yaml`, plus zoomed BEV visualizations in `visuals/`.
+- **Developer diagnostics (`<output-dir>/diagnostics/`)**: `metrics.yaml`, `acceptance_report.yaml`, `scene_comparison.yaml/.csv`, `method_comparison.yaml/.csv`, `scene_sufficiency.yaml`, `loop_closure.yaml`; add `--save-debug` to also emit per-pair `pair_reviews/` (PLY/NPZ/PNG) and merged clouds.
 
 ## Why the docs are split
 

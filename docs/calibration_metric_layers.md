@@ -10,6 +10,7 @@ Open `customer_summary.yaml` first.
 | Module | Customer fields |
 | --- | --- |
 | Camera intrinsic | verdict, release readiness, accepted/required samples, average and P95 reprojection error, occupied image cells, visual-review paths |
+| LiDAR-to-LiDAR | verdict, release readiness, final `calibrated_tf.yaml`, healthy/total scenes, repeatability P95, loop residuals, per-scene recapture advice, `visuals/` BEV paths |
 | GRIL LiDAR-to-IMU | review verdict, complete rotation/translation/time result, LiDAR scan count, IMU sample count |
 
 The GRIL summary remains `review_required` until independent trajectory,
