@@ -22,6 +22,10 @@ from lidar2imu.algorithms.joint_dual_calib import (
     JointCalibrationConfig,
     run_joint_dual_calibration,
 )
+from lidar2imu.algorithms.segmented_calib import (
+    SegmentedCalibrationConfig,
+    calibrate_segments,
+)
 from lidar2imu.dataset_io import load_dataset, write_dataset
 from lidar2imu.evaluation import write_input_contract
 from lidar2imu.evaluation.abtest import build_abtest_report, write_abtest_report
@@ -40,6 +44,10 @@ from lidar2imu.evaluation.migration_review import (
 from lidar2imu.evaluation.quality_gates import (
     evaluate_run_quality_gates,
     write_quality_gate_report,
+)
+from lidar2imu.evaluation.segment_diagnostics import (
+    SegmentScreeningConfig,
+    screen_segments,
 )
 from lidar2imu.reference.gril.identity import REFERENCE
 from lidar2imu.reference.gril.runner import ReferenceRunConfig, run_reference
@@ -636,6 +644,122 @@ def _add_calibrate_dual_joint(subparsers) -> None:
     parser.set_defaults(handler=_calibrate_dual_joint)
 
 
+def _screen_segments(args: argparse.Namespace) -> None:
+    initial_r = None
+    if args.initial_extrinsic_yaml is not None:
+        from lidar2lidar.extrinsic_io import load_extrinsics_file
+
+        mat, _, _, _, _ = load_extrinsics_file(str(args.initial_extrinsic_yaml))
+        initial_r = mat[:3, :3]
+    cfg = SegmentScreeningConfig(
+        lidar_topic=args.lidar_topic,
+        secondary_lidar_topic=args.secondary_lidar_topic,
+        imu_topic=args.imu_topic,
+        pose_topic=args.pose_topic,
+        max_imu_gap_s=args.max_imu_gap_s,
+        max_lidar_gap_s=args.max_lidar_gap_s,
+        min_static_anchor_s=args.min_static_anchor_s,
+        safe_demo_speed_mps=args.safe_speed_mps,
+        safe_demo_omega_rad_s=args.safe_omega_rad_s,
+        initial_R_LI=initial_r,
+    )
+    screen_segments(
+        list(args.input),
+        args.output_dir,
+        cfg,
+        cache_dir=args.cache_dir,
+    )
+    print(args.output_dir / "segment_report.yaml")
+    print(args.output_dir / "recommendations.yaml")
+    print(args.output_dir / "segment_summary.md")
+
+
+def _add_screen_segments(subparsers) -> None:
+    parser = subparsers.add_parser(
+        "screen-segments",
+        help=(
+            "Screen multi-segment records/zips/canonical datasets, accumulate "
+            "per-block Fisher info, plot diagnostics, and emit recollection advice"
+        ),
+    )
+    parser.add_argument("--input", type=Path, action="append", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--lidar-topic")
+    parser.add_argument("--secondary-lidar-topic")
+    parser.add_argument("--imu-topic")
+    parser.add_argument("--pose-topic", default="/apollo/localization/pose")
+    parser.add_argument("--max-imu-gap-s", type=float, default=0.050)
+    parser.add_argument("--max-lidar-gap-s", type=float, default=0.160)
+    parser.add_argument("--min-static-anchor-s", type=float, default=3.0)
+    parser.add_argument("--safe-speed-mps", type=float, default=5.0)
+    parser.add_argument("--safe-omega-rad-s", type=float, default=0.35)
+    parser.add_argument("--initial-extrinsic-yaml", type=Path)
+    parser.set_defaults(handler=_screen_segments)
+
+
+def _calibrate_segments(args: argparse.Namespace) -> None:
+    trace_map: dict[str, Path] = {}
+    for item in args.segment_batch_trace or []:
+        if "=" not in item:
+            raise ValueError(
+                f"Expected SEGMENT_ID=PATH for --segment-batch-trace, got {item!r}"
+            )
+        sid, path_str = item.split("=", 1)
+        trace_map[sid.strip()] = Path(path_str.strip())
+    cfg = SegmentedCalibrationConfig(
+        lidar_topic=args.lidar_topic,
+        imu_topic=args.imu_topic,
+        pose_topic=args.pose_topic,
+        holdout_segment=args.holdout_segment,
+        external_extrinsic_yaml=args.external_extrinsic_yaml,
+        initial_extrinsic_yaml=args.initial_extrinsic_yaml,
+        t_z_prior_m=args.t_z_prior_m,
+        t_z_prior_sigma_m=args.t_z_prior_sigma_m,
+        odom_voxel_m=args.odom_voxel_m,
+        run_loso=not args.skip_loso,
+        run_sensitivity=not args.skip_sensitivity,
+        run_seed_repeatability=not args.skip_seed_repeatability,
+        cache_dir=args.cache_dir,
+    )
+    calibrate_segments(
+        list(args.input),
+        args.output_dir,
+        cfg,
+        batch_traces=trace_map or None,
+    )
+    print(args.output_dir / "segmented_calibration_report.yaml")
+    print(args.output_dir / "calibration_summary.md")
+    print(args.output_dir / "diagnostics" / "calibration_review.html")
+
+
+def _add_calibrate_segments(subparsers) -> None:
+    parser = subparsers.add_parser(
+        "calibrate-segments",
+        help=(
+            "Run multi-segment LiDAR-IMU calibration with static anchors, "
+            "holdout, LOSO, sensitivity, and optional external reference validation"
+        ),
+    )
+    parser.add_argument("--input", type=Path, action="append", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--lidar-topic")
+    parser.add_argument("--imu-topic")
+    parser.add_argument("--pose-topic", default="/apollo/localization/pose")
+    parser.add_argument("--holdout-segment")
+    parser.add_argument("--external-extrinsic-yaml", type=Path)
+    parser.add_argument("--initial-extrinsic-yaml", type=Path)
+    parser.add_argument("--t-z-prior-m", type=float)
+    parser.add_argument("--t-z-prior-sigma-m", type=float, default=0.04)
+    parser.add_argument("--odom-voxel-m", type=float, default=0.35)
+    parser.add_argument("--segment-batch-trace", action="append")
+    parser.add_argument("--skip-loso", action="store_true")
+    parser.add_argument("--skip-sensitivity", action="store_true")
+    parser.add_argument("--skip-seed-repeatability", action="store_true")
+    parser.set_defaults(handler=_calibrate_segments)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Prepare and compare ROS-independent GRIL migration inputs"
@@ -654,6 +778,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_quality_gates(subparsers)
     _add_dual_diagnostics(subparsers)
     _add_calibrate_dual_joint(subparsers)
+    _add_screen_segments(subparsers)
+    _add_calibrate_segments(subparsers)
     reference = subparsers.add_parser(
         "reference-info", help="Print the frozen ROS-GRIL reference identity"
     )

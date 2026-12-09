@@ -395,6 +395,39 @@ plus explicit `z_cm_observable: false` planar nullspace reporting). Pass
 - **`v3` (experimental, LOTO-guarded)**: Turn-window `100 Hz` IMU-preintegrated
   cross-time multi-LiDAR plane BA with LOTO rollback protection.
 
+### Multi-segment screening and segmented calibration (`screen-segments`, `calibrate-segments`)
+
+When a capture cannot be recorded as one continuous figure-8 (for example,
+separate turning, straight acceleration/braking, and `3–5 s` static segments
+with inter-segment gaps), screen segments first before invoking a solver:
+
+```bash
+python3 -m lidar2imu.cli screen-segments \
+  --input /path/to/segmented_bags_or_zip \
+  --output-dir outputs/gril/segmented_screening
+```
+
+This classifies each segment (`STATIC_ANCHOR`, `TURN_BIDIR`, `TURN_ASYM`,
+`STRAIGHT_ACCEL`, `STATIC_SHORT`, `REJECT_GAP`), accumulates Fisher information
+matrices across valid segments at a common linearization point (never adding
+progress percentages), separates `H_omega` from `H_rot` and planar `2x2`
+lever-arm observability from `t_z` (`PRIOR_DOMINATED`), generates
+`diagnostics/segment_review.html`, and outputs `recommendations.yaml` with
+actionable recapture maneuvers (slalom, brake-into-turn/accel-out, static
+anchors) and lateral-acceleration safety envelopes.
+
+To run segmented kinematic + static-anchor calibration with independent
+validation (holdout velocity preintegration & pure-IMU deskew wall thickness,
+leave-one-segment-out, seed repeatability, tau/lambda sensitivity, and optional
+external reference comparison):
+
+```bash
+python3 -m lidar2imu.cli calibrate-segments \
+  --input /path/to/segmented_bags_or_zip \
+  --output-dir outputs/gril/segmented_calib \
+  --t-z-prior-m 0.48
+```
+
 ## 5. Review outputs
 
 ```text

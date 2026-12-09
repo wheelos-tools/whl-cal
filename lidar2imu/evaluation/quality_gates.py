@@ -526,33 +526,74 @@ def evaluate_run_quality_gates(
     R_LI = np.asarray(primary["rotation_LI_matrix"], dtype=np.float64)
     R_IL = R_LI.T
 
-    # 3a) Rotation SO(3) Gauss-Newton information matrix:
-    # Combine gyro alignment sensitivity -[R_IL w_I]_x, ground-normal alignment,
-    # and dynamic planar acceleration sensitivity -[R_IL (a_I - g_I)]_x.
-    H_rot = np.zeros((3, 3), dtype=np.float64)
+    # 3a) Rotation SO(3) Gauss-Newton information matrices:
+    # Keep H_omega (gyro-only), H_acc_rot (dynamic acceleration), and H_ground
+    # explicitly separated before forming combined H_rot.
+    H_omega = np.zeros((3, 3), dtype=np.float64)
+    H_omega_imu = np.zeros((3, 3), dtype=np.float64)
+    H_acc_rot = np.zeros((3, 3), dtype=np.float64)
+    H_acc_rot_imu = np.zeros((3, 3), dtype=np.float64)
+    H_ground = np.zeros((3, 3), dtype=np.float64)
+    H_ground_imu = np.zeros((3, 3), dtype=np.float64)
     a_mean = np.mean(imu_a_sync, axis=0)
     for k in range(20, max(21, n_states - 20)):
+        J_gyro_i = _skew(imu_w_sync[k])
+        J_acc_i = _skew(imu_a_sync[k] - a_mean)
         J_gyro = _skew(R_IL @ imu_w_sync[k])
         J_acc = _skew(R_IL @ (imu_a_sync[k] - a_mean))
-        H_rot += J_gyro.T @ J_gyro + 0.25 * (J_acc.T @ J_acc)
+        H_omega_imu += J_gyro_i.T @ J_gyro_i
+        H_omega += J_gyro.T @ J_gyro
+        H_acc_rot_imu += J_acc_i.T @ J_acc_i
+        H_acc_rot += J_acc.T @ J_acc
     if len(arrays["ground_normal"]) > 0:
         n_mean = np.mean(arrays["ground_normal"], axis=0)
         J_gnd = _skew(n_mean)
-        H_rot += float(len(arrays["ground_normal"])) * 0.05 * (J_gnd.T @ J_gnd)
+        J_gnd_i = _skew(R_LI @ n_mean)
+        w_gnd = float(len(arrays["ground_normal"])) * 0.05
+        H_ground = w_gnd * (J_gnd.T @ J_gnd)
+        H_ground_imu = w_gnd * (J_gnd_i.T @ J_gnd_i)
+    H_rot = H_omega + 0.25 * H_acc_rot + H_ground
     rot_eigs = np.linalg.eigvalsh(H_rot)
+    omega_eigs = np.linalg.eigvalsh(H_omega)
+    acc_rot_eigs = np.linalg.eigvalsh(H_acc_rot)
     rot_min_eig = float(rot_eigs[0])
     rot_cond = float(rot_eigs[-1] / max(1e-9, rot_eigs[0]))
 
+    data_accum_len = max(1.0, float(native_conf.get("data_accum_length", 350.0)))
+    scaled_omega = omega_eigs / data_accum_len
+    gril_raw_rot_pct = [
+        float(scaled_omega[1] * scaled_omega[2]),
+        float(scaled_omega[0] * scaled_omega[2]),
+        float(scaled_omega[0] * scaled_omega[1]),
+    ]
+
     # 3b) Translation lever-arm kinematic regressor A_k = [w_L]_x^2 + [alpha_L]_x
+    # Strictly isolate 2x2 planar blocks (rows 0:2, cols 0:2) and marginalize
+    # constant accelerometer bias so vertical Z-row pitch bounce never inflates sv_xy.
     A_blocks = []
+    A_planar_blocks = []
     for k in range(20, max(21, n_states - 20)):
         w_L = R_IL @ imu_w_sync[k]
         al_L = R_IL @ imu_alpha[k]
         W = _skew(w_L)
-        A_blocks.append(W @ W + _skew(al_L))
+        A_mat = W @ W + _skew(al_L)
+        A_blocks.append(A_mat)
+        A_planar_blocks.append(A_mat[:2, :2])
     A_stack = np.vstack(A_blocks) if A_blocks else np.zeros((3, 3), dtype=np.float64)
     sv_3d = np.linalg.svd(A_stack, compute_uv=False)
-    sv_xy = np.linalg.svd(A_stack[:, :2], compute_uv=False)
+    sv_xy_3d_rows_legacy = np.linalg.svd(A_stack[:, :2], compute_uv=False)
+    if A_planar_blocks:
+        Ap_arr = np.asarray(A_planar_blocks, dtype=np.float64)
+        Ap_marg = (Ap_arr - Ap_arr.mean(axis=0, keepdims=True)).reshape(-1, 2)
+        sv_xy = np.linalg.svd(Ap_marg, compute_uv=False)
+        H_planar = Ap_marg.T @ Ap_marg
+    else:
+        sv_xy = np.zeros(2, dtype=np.float64)
+        H_planar = np.zeros((2, 2), dtype=np.float64)
+    planar_eigs = np.linalg.eigvalsh(H_planar)
+    sigma_acc_noise = 0.50
+    cov_planar = np.linalg.inv(H_planar + 1e-6 * np.eye(2)) * (sigma_acc_noise**2)
+    sigma_xy_m = [float(math.sqrt(max(0.0, cov_planar[i, i]))) for i in range(2)]
 
     set_boundary = bool(native_conf.get("set_boundary", False))
     bound_th = float(native_conf.get("bound_th", 0.1))
@@ -586,8 +627,13 @@ def evaluate_run_quality_gates(
         and "z" not in boundary_hit_axes
     )
 
-    # 3c) Time-offset observability (angular acceleration energy + bounded Pearson peak)
-    alpha_energy = float(np.sum(imu_alpha[20 : max(21, n_states - 20)] ** 2) * dt_med)
+    # 3c) Time-offset observability (angular acceleration + linear jerk + Pearson peak)
+    alpha_eval = imu_alpha[20 : max(21, n_states - 20)]
+    alpha_energy = float(np.sum(alpha_eval**2) * dt_med)
+    alpha_z_energy = float(np.sum(alpha_eval[:, 2] ** 2) * dt_med)
+    imu_a_dyn = imu_a_sync - a_mean
+    imu_jerk = np.gradient(imu_a_dyn, dt_med, axis=0)[20 : max(21, n_states - 20)]
+    linear_jerk_energy = float(np.sum(imu_jerk**2) * dt_med)
     lid_w_norm = np.linalg.norm(_zero_phase_smooth(arrays["lid_w"]), axis=1)
     di = omega_norm - np.mean(omega_norm)
     dl = lid_w_norm - np.mean(lid_w_norm)
@@ -658,6 +704,25 @@ def evaluate_run_quality_gates(
         if float(val) >= 0.97 * gyro_bias_bound_rad_s
     ]
 
+    # Normalized parameter-block observability (H_tot separated by block & source)
+    sigma_gyro_rad_s = 0.02
+    sigma_acc_rot = 0.35
+    H_rp_raw = H_omega_imu[:2, :2] + H_ground_imu[:2, :2]
+    H_rp = H_rp_raw / (sigma_gyro_rad_s**2)
+    cov_rp = np.linalg.inv(H_rp + 1e-6 * np.eye(2))
+    sigma_rp_deg = [
+        float(math.degrees(math.sqrt(max(0.0, cov_rp[i, i])))) for i in range(2)
+    ]
+    h_yaw_total = (H_omega_imu[2, 2] / (sigma_gyro_rad_s**2)) + (
+        H_acc_rot_imu[2, 2] / (sigma_acc_rot**2)
+    )
+    sigma_yaw_deg = float(math.degrees(1.0 / math.sqrt(max(1e-6, h_yaw_total))))
+    h_tau_total = float(
+        np.sum(alpha_eval**2) / (sigma_gyro_rad_s**2)
+        + np.sum(imu_jerk**2) / (sigma_acc_noise**2)
+    )
+    sigma_tau_s = float(1.0 / math.sqrt(max(1e-6, h_tau_total)))
+
     observability = {
         "rotation": {
             "status": (
@@ -666,6 +731,11 @@ def evaluate_run_quality_gates(
                 else "unobservable"
             ),
             "hessian_eigenvalues": [float(x) for x in rot_eigs],
+            "gyro_only_hessian_eigenvalues": [float(x) for x in omega_eigs],
+            "acc_rot_hessian_eigenvalues": [float(x) for x in acc_rot_eigs],
+            "gyro_only_yaw_info_zz": float(H_omega_imu[2, 2]),
+            "acc_yaw_info_zz": float(H_acc_rot_imu[2, 2]),
+            "gril_raw_rot_pct_rad4_s4": gril_raw_rot_pct,
             "condition_number": rot_cond,
         },
         "translation": {
@@ -679,6 +749,11 @@ def evaluate_run_quality_gates(
             ),
             "singular_values_3d": [float(x) for x in sv_3d],
             "singular_values_xy": [float(x) for x in sv_xy],
+            "singular_values_xy_legacy_3d_rows": [
+                float(x) for x in sv_xy_3d_rows_legacy
+            ],
+            "planar_hessian_2x2_eigenvalues": [float(x) for x in planar_eigs],
+            "planar_sigma_xy_m": sigma_xy_m,
             "set_boundary": set_boundary,
             "bound_th_m": bound_th,
             "boundary_hit_axes": boundary_hit_axes,
@@ -688,6 +763,8 @@ def evaluate_run_quality_gates(
                 "observable" if time_observable else "unobservable_or_out_of_bounds"
             ),
             "angular_acc_energy_rad2_s3": alpha_energy,
+            "angular_acc_z_energy_rad2_s3": alpha_z_energy,
+            "linear_acc_jerk_energy_m2_s5": linear_jerk_energy,
             "bounded_xcorr_peak_pearson": best_pearson,
             "bounded_xcorr_lag_s": best_lag_s,
             "estimated_time_offset_s": primary["time_offset_s"],
@@ -696,6 +773,53 @@ def evaluate_run_quality_gates(
             "trace_timediff_imu_wrt_lidar_s": trace_timediff_s,
             "residual_time_offset_s": residual_time_offset_s,
             "missing_clock_offset_metadata": missing_clock_metadata,
+        },
+        "parameter_blocks": {
+            "roll_pitch": {
+                "status": (
+                    "DATA_OBSERVED"
+                    if float(np.linalg.eigvalsh(H_rp)[0]) >= 100.0
+                    else "UNOBSERVABLE"
+                ),
+                "normalized_min_eig": float(
+                    np.linalg.eigvalsh(H_rp_raw)[0]
+                    / thresholds.min_rot_hessian_min_eig
+                ),
+                "sigma_deg": sigma_rp_deg,
+            },
+            "yaw": {
+                "status": (
+                    "DATA_OBSERVED"
+                    if (H_omega_imu[2, 2] + 0.25 * H_acc_rot_imu[2, 2])
+                    >= thresholds.min_rot_hessian_min_eig
+                    else "UNOBSERVABLE"
+                ),
+                "gyro_only_zz": float(H_omega_imu[2, 2]),
+                "acc_dyn_zz": float(H_acc_rot_imu[2, 2]),
+                "sigma_deg": sigma_yaw_deg,
+            },
+            "translation_xy": {
+                "status": "DATA_OBSERVED" if trans_xy_observable else "UNOBSERVABLE",
+                "normalized_min_eig": float(
+                    planar_eigs[0] / (thresholds.min_trans_xy_min_sv**2)
+                ),
+                "sigma_m": sigma_xy_m,
+            },
+            "translation_z": {
+                "status": (
+                    "DATA_OBSERVED"
+                    if trans_z_kinematically_observable
+                    else "PRIOR_DOMINATED"
+                ),
+                "sv_3d_min": float(sv_3d[-1]),
+            },
+            "time_offset": {
+                "status": "DATA_OBSERVED" if time_observable else "UNOBSERVABLE",
+                "normalized_alpha_energy": float(
+                    alpha_energy / thresholds.min_time_alpha_energy
+                ),
+                "sigma_s": sigma_tau_s,
+            },
         },
         "bias": {
             "acc_bias_lidar_m_s2": [float(x) for x in ba_L],

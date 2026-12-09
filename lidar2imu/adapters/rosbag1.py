@@ -6,8 +6,6 @@ from collections import Counter
 from tempfile import TemporaryFile
 
 import numpy as np
-from rosbags.rosbag1 import Reader
-from rosbags.typesys import Stores, get_typestore
 
 from common.geometry import quaternion_xyzw_to_matrix
 from lidar2imu.adapters.base import AdapterConfig, pack_imu
@@ -96,6 +94,9 @@ class Rosbag1Adapter:
         self.config = config
 
     def read(self) -> CanonicalDataset:
+        from rosbags.rosbag1 import Reader
+        from rosbags.typesys import Stores, get_typestore
+
         self.config.validate()
         typestore = get_typestore(Stores.ROS1_NOETIC)
         imu_samples: list[tuple[int, np.ndarray, np.ndarray]] = []
