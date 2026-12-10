@@ -80,8 +80,10 @@ class SegmentScreeningConfig:
     # Safety reference for field collection recommendation
     safe_demo_speed_mps: float = 5.0
     safe_demo_omega_rad_s: float = 0.35
-    # Optional prior / linearization seed R_LI (3x3)
+    # Optional prior / linearization seed R_LI (3x3) and gap window recovery
     initial_R_LI: np.ndarray | None = None
+    recover_gap_windows: bool = False
+    min_recovered_gap_window_s: float = 10.0
 
 
 def parse_flatbuffer_pointcloud(
@@ -127,12 +129,8 @@ def parse_flatbuffer_pointcloud(
     mo = _foff(12)
     if mo:
         meas_t = struct.unpack_from("<d", buf, root_off + mo)[0]
-    width = (
-        struct.unpack_from("<I", buf, root_off + _foff(14))[0] if _foff(14) else 0
-    )
-    height = (
-        struct.unpack_from("<I", buf, root_off + _foff(16))[0] if _foff(16) else 0
-    )
+    width = struct.unpack_from("<I", buf, root_off + _foff(14))[0] if _foff(14) else 0
+    height = struct.unpack_from("<I", buf, root_off + _foff(16))[0] if _foff(16) else 0
 
     records = None
     n_pts = 0
@@ -206,15 +204,14 @@ def _files_cache_key(record_files: list[str], extra_tag: str) -> str:
 def _render_html_table(headers: list[str], rows: list[list[Any]]) -> str:
     th = "".join(f"<th>{html.escape(h)}</th>" for h in headers)
     trs = "".join(
-        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>"
-        for row in rows
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows
     )
     return f"<table><tr>{th}</tr>{trs}</table>"
 
 
 def _render_html_document(title: str, body_html: str) -> str:
     return (
-        "<!doctype html>\n<html><head><meta charset=\"utf-8\">"
+        '<!doctype html>\n<html><head><meta charset="utf-8">'
         f"<title>{html.escape(title)}</title>\n<style>\n"
         "body { font-family: sans-serif; margin: 24px; color: #222; }\n"
         "table { border-collapse: collapse; width: 100%; margin: 12px 0; "
@@ -466,9 +463,7 @@ def _extract_segment_signals_from_records(
                     lidar_times[topic].append(_extract_msg_timestamp_s(msg, rec_ns))
                     if lidar_sample_xyz.get(topic) is None and hasattr(msg, "point"):
                         pts = list(msg.point)
-                        xyz = np.array(
-                            [[p.x, p.y, p.z] for p in pts], dtype=np.float64
-                        )
+                        xyz = np.array([[p.x, p.y, p.z] for p in pts], dtype=np.float64)
                         lidar_sample_xyz[topic] = xyz
                         lidar_samples[topic] = _extract_lidar_sample_stats(
                             xyz, str(getattr(msg, "frame_id", ""))
@@ -506,9 +501,11 @@ def _extract_segment_signals_from_records(
                     vel = msg.pose.linear_velocity
                     pose_rows.append(
                         (
-                            meas_s
-                            if meas_s > 0.0
-                            else (hdr_s if hdr_s > 0.0 else rec_ns * 1e-9),
+                            (
+                                meas_s
+                                if meas_s > 0.0
+                                else (hdr_s if hdr_s > 0.0 else rec_ns * 1e-9)
+                            ),
                             float(pos.x),
                             float(pos.y),
                             float(pos.z),
@@ -878,9 +875,7 @@ def _analyze_single_segment(
         if stationary_s >= cfg.min_static_anchor_s and l_sample.get("ground_ok", True):
             classification = "STATIC_ANCHOR"
             usable = True
-            reasons.append(
-                "static_anchor_for_bias_gravity_roll_pitch_and_dual_l2l_tz"
-            )
+            reasons.append("static_anchor_for_bias_gravity_roll_pitch_and_dual_l2l_tz")
             qualified_status = "合格（静态锚点）"
             role_zh = "静态锚点"
             v_cells = l_sample.get("vertical_cells_0p5m", 0)
@@ -1133,9 +1128,7 @@ def _evaluate_subset_observability(
     rp_ok = rp_norm_eig >= 1.0 and max(sigma_rp_deg) <= cfg.target_1sigma_rp_deg
     yaw_ok = yaw_norm_eig >= 1.0 and sigma_yaw_deg <= cfg.target_1sigma_yaw_deg
     xy_ok = xy_norm_eig >= 1.0 and max(sigma_xy_m) <= cfg.target_1sigma_xy_m
-    z_kinematic_ok = (
-        z_norm_eig >= 1.0 and sigma_z_kinematic_m <= cfg.target_1sigma_z_m
-    )
+    z_kinematic_ok = z_norm_eig >= 1.0 and sigma_z_kinematic_m <= cfg.target_1sigma_z_m
     tau_ok = (
         alpha_z_energy >= cfg.min_tau_alpha_z_energy or linear_jerk_energy >= 2.0
     ) and sigma_tau_s <= cfg.target_1sigma_tau_s
@@ -1185,11 +1178,7 @@ def _evaluate_subset_observability(
                 "status": (
                     "DATA_OBSERVED"
                     if xy_ok
-                    else (
-                        "WEAK_EXCITED"
-                        if xy_norm_eig >= 0.35
-                        else "UNOBSERVABLE"
-                    )
+                    else ("WEAK_EXCITED" if xy_norm_eig >= 0.35 else "UNOBSERVABLE")
                 ),
                 "normalized_min_eig": round(xy_norm_eig, 3),
                 "sigma_1_m": [round(v, 4) for v in sigma_xy_m],
@@ -1197,11 +1186,7 @@ def _evaluate_subset_observability(
                 "sources": ["planar_2x2_centripetal_and_alpha_z"],
             },
             "translation_z": {
-                "status": (
-                    "DATA_OBSERVED"
-                    if z_kinematic_ok
-                    else "PRIOR_DOMINATED"
-                ),
+                "status": ("DATA_OBSERVED" if z_kinematic_ok else "PRIOR_DOMINATED"),
                 "normalized_min_eig": round(z_norm_eig, 3),
                 "kinematic_sigma_1_m": round(sigma_z_kinematic_m, 4),
                 "dual_l2l_relative_z_anchored": bool(static_anchor_dual_overlap),
@@ -1270,9 +1255,7 @@ def _build_recollection_advice(
         a_lat_demo = w_demo * v_demo
         # 40s slalom with |alpha_z| ~ 0.35 rad/s^2 adds ~3.1 rad^2/s^3
         est_new_alpha = alpha_z_now + 0.35**2 * 25.0
-        est_new_xy_sig = xy_sig_max / math.sqrt(
-            max(1.2, 1.0 + 2.0 / max(xy_norm, 0.2))
-        )
+        est_new_xy_sig = xy_sig_max / math.sqrt(max(1.2, 1.0 + 2.0 / max(xy_norm, 0.2)))
         actions.append(
             {
                 "priority": "high",
@@ -1679,9 +1662,7 @@ def _extract_segment_signals_cached(
             return meta
         with np.load(arr_path, allow_pickle=False) as z:
             has_pose = "pose_arr" in z and len(z["pose_arr"]) > 0
-            pose_arr = (
-                np.asarray(z["pose_arr"], dtype=np.float64) if has_pose else None
-            )
+            pose_arr = np.asarray(z["pose_arr"], dtype=np.float64) if has_pose else None
             return {
                 **meta,
                 "segment_id": scene["scene_id"],
@@ -1699,9 +1680,7 @@ def _extract_segment_signals_cached(
         return raw
 
     meta_save = {
-        k: v
-        for k, v in raw.items()
-        if k not in {"imu_t", "imu_w", "imu_a", "pose_arr"}
+        k: v for k, v in raw.items() if k not in {"imu_t", "imu_w", "imu_a", "pose_arr"}
     }
     for lk in ("lidar_info", "secondary_lidar_info"):
         if isinstance(meta_save.get(lk), dict) and "sample_xyz" in meta_save[lk]:
@@ -1764,9 +1743,20 @@ def _discover_inputs(
         elif p.is_dir() and (p / "dataset.yaml").is_file():
             canonical_dirs.append(p)
         elif p.is_dir():
-            for zf_path in sorted(p.rglob("*.zip")):
-                _scan_record_dir(_extract_zip(zf_path, idx))
             _scan_record_dir(p)
+            unpacked_names = {
+                Path(rf).name for sc in discovered_records for rf in sc["record_files"]
+            }
+            for zf_path in sorted(p.rglob("*.zip")):
+                with zipfile.ZipFile(zf_path, "r") as zf:
+                    rec_members = [
+                        Path(m).name
+                        for m in zf.namelist()
+                        if ".record." in m or m.endswith(".record")
+                    ]
+                if rec_members and all(m in unpacked_names for m in rec_members):
+                    continue
+                _scan_record_dir(_extract_zip(zf_path, idx))
         else:
             discovered_records.extend(group_record_scenes(str(p)))
 
@@ -1829,7 +1819,9 @@ def _write_segment_summary_md(report: dict[str, Any], output_dir: Path) -> Path:
             f"{seg.get('reason_zh', '')} |"
         )
     lines.extend(["", "## 2. 分参数块可观测性（先累加 Hessian 再求判据）", ""])
-    lines.append("| 参数块 | 状态 | 归一化最小特征值 $\\tilde{\\lambda}_{\\min}$ | 来源 |")
+    lines.append(
+        "| 参数块 | 状态 | 归一化最小特征值 $\\tilde{\\lambda}_{\\min}$ | 来源 |"
+    )
     lines.append("| :--- | :--- | :--- | :--- |")
     for name, b in report["combined_observability"]["parameter_blocks"].items():
         val = b.get("normalized_min_eig", b.get("alpha_z_energy_rad2_s3", ""))
@@ -1840,9 +1832,7 @@ def _write_segment_summary_md(report: dict[str, Any], output_dir: Path) -> Path:
         lines.append(
             f"### 建议 {i} [{act['priority'].upper()}]：{act['maneuver_type']}"
         )
-        lines.append(
-            f"- **补足参数块**：{', '.join(act['missing_parameter_blocks'])}"
-        )
+        lines.append(f"- **补足参数块**：{', '.join(act['missing_parameter_blocks'])}")
         lines.append(f"- **具体采集方式**：{act['details']}")
         lines.append(f"- **预期指标改善**：{act['expected_metric_improvement']}")
         lines.append(f"- **安全约束**：{act['safety_constraints']}")
@@ -1895,9 +1885,7 @@ def screen_segments(
             )
             if int(np.sum(stat_m)) >= 50:
                 stat_gravs.append(np.median(a[stat_m], axis=0))
-        global_grav = (
-            np.median(np.vstack(stat_gravs), axis=0) if stat_gravs else None
-        )
+        global_grav = np.median(np.vstack(stat_gravs), axis=0) if stat_gravs else None
 
         analyzed = [
             _analyze_single_segment(
@@ -1905,6 +1893,46 @@ def screen_segments(
             )
             for raw in raw_segments
         ]
+        if cfg.recover_gap_windows:
+            recovered: list[dict[str, Any]] = []
+            for raw, seg in zip(raw_segments, analyzed):
+                if seg.get("classification") != "REJECT_GAP":
+                    continue
+                for wi, gw in enumerate(seg.get("gap_recoverable_windows", [])):
+                    if float(gw["duration_s"]) < cfg.min_recovered_gap_window_s:
+                        continue
+                    t0_s = float(gw["start_ns"]) * 1e-9
+                    t1_s = float(gw["end_ns"]) * 1e-9
+                    imask = (raw["imu_t"] >= t0_s) & (raw["imu_t"] <= t1_s)
+                    if int(np.sum(imask)) < 100:
+                        continue
+                    sub_raw = dict(raw)
+                    sub_raw["segment_id"] = f"{raw['segment_id']}_win{wi}"
+                    sub_raw["imu_t"] = raw["imu_t"][imask]
+                    sub_raw["imu_w"] = raw["imu_w"][imask]
+                    sub_raw["imu_a"] = raw["imu_a"][imask]
+                    if raw.get("pose_arr") is not None:
+                        pm = (raw["pose_arr"][:, 0] >= t0_s - 0.1) & (
+                            raw["pose_arr"][:, 0] <= t1_s + 0.1
+                        )
+                        sub_raw["pose_arr"] = (
+                            raw["pose_arr"][pm] if int(np.sum(pm)) >= 5 else None
+                        )
+                    sub_seg = _analyze_single_segment(
+                        sub_raw,
+                        cfg,
+                        global_static_gravity_imu=global_grav,
+                        R_IL_0=R_IL_0,
+                    )
+                    if sub_seg.get("usable_for_calibration"):
+                        sub_seg["parent_segment_id"] = raw["segment_id"]
+                        sub_seg["time_window_s"] = [t0_s, t1_s]
+                        sub_seg["reason_zh"] = (
+                            f"从断流段 {raw['segment_id']} 切分恢复的连续窗口 "
+                            f"({gw['duration_s']:.1f}s)；" + sub_seg["reason_zh"]
+                        )
+                        recovered.append(sub_seg)
+            analyzed.extend(recovered)
 
     # Sort chronologically by start time
     analyzed.sort(key=lambda s: float(s.get("t_start_s", 0.0)))

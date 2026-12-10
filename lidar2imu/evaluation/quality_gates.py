@@ -782,8 +782,7 @@ def evaluate_run_quality_gates(
                     else "UNOBSERVABLE"
                 ),
                 "normalized_min_eig": float(
-                    np.linalg.eigvalsh(H_rp_raw)[0]
-                    / thresholds.min_rot_hessian_min_eig
+                    np.linalg.eigvalsh(H_rp_raw)[0] / thresholds.min_rot_hessian_min_eig
                 ),
                 "sigma_deg": sigma_rp_deg,
             },

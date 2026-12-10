@@ -69,10 +69,15 @@ class SegmentedCalibrationConfig:
     run_loso: bool = True
     run_sensitivity: bool = True
     run_seed_repeatability: bool = True
+    recover_gap_windows: bool = False
     cache_dir: Path | None = None
 
 
-def _filter_scan_xyz(xyz: np.ndarray, max_points: int) -> np.ndarray | None:
+def _filter_scan_xyz(
+    xyz: np.ndarray,
+    max_points: int,
+    pt_dt: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
     if len(xyz) == 0:
         return None
     r_xy = np.hypot(xyz[:, 0], xyz[:, 1])
@@ -86,9 +91,16 @@ def _filter_scan_xyz(xyz: np.ndarray, max_points: int) -> np.ndarray | None:
     if int(np.sum(fin)) < 60:
         return None
     pts = xyz[fin]
+    dts = (
+        pt_dt[fin]
+        if pt_dt is not None and len(pt_dt) == len(xyz)
+        else np.zeros(len(pts), dtype=np.float64)
+    )
     if len(pts) > max_points:
-        pts = pts[:: max(1, len(pts) // max_points)]
-    return pts
+        step = max(1, len(pts) // max_points)
+        pts = pts[::step]
+        dts = dts[::step]
+    return pts, dts
 
 
 def _read_segment_scans_and_imu(
@@ -97,16 +109,20 @@ def _read_segment_scans_and_imu(
     imu_topic: str,
     *,
     max_points_per_scan: int = 12000,
+    time_window_s: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     _, types = _inventory_record_channels(record_files)
     is_flat = types.get(lidar_topic, "") in _FLAT_PC_TYPES
 
     imu_rows: list[tuple[float, float, float, float, float, float, float]] = []
     scans_xyz: list[np.ndarray] = []
+    scans_pt_dt: list[np.ndarray] = []
     scans_t_mid: list[float] = []
     lidar_frame = ""
     imu_frame = ""
     wanted = {imu_topic, lidar_topic}
+    win_t0 = float(time_window_s[0]) if time_window_s is not None else None
+    win_t1 = float(time_window_s[1]) if time_window_s is not None else None
 
     for rf in record_files:
         with Record(rf) as rec:
@@ -136,16 +152,19 @@ def _read_segment_scans_and_imu(
                         recs = info["records"]
                         if recs is None or len(recs) == 0:
                             continue
-                        xyz = np.column_stack(
-                            [recs["x"], recs["y"], recs["z"]]
-                        ).astype(np.float64)
-                        pts = _filter_scan_xyz(xyz, max_points_per_scan)
-                        if pts is None:
-                            continue
+                        pre_step = max(1, len(recs) // (max_points_per_scan * 3))
+                        if pre_step > 1:
+                            recs = recs[::pre_step]
+                        xyz = np.column_stack([recs["x"], recs["y"], recs["z"]]).astype(
+                            np.float64
+                        )
                         pt_ns = recs["timestamp"].astype(np.int64)
                         valid_pt = pt_ns > 0
                         if np.any(valid_pt):
                             t_mid = float(np.median(pt_ns[valid_pt]) * 1e-9)
+                            raw_dt = np.clip(
+                                pt_ns.astype(np.float64) * 1e-9 - t_mid, -0.15, 0.15
+                            )
                         else:
                             t_end = (
                                 info["measurement_time_s"]
@@ -157,7 +176,18 @@ def _read_segment_scans_and_imu(
                                 )
                             )
                             t_mid = t_end - 0.05
+                            raw_dt = np.zeros(len(xyz), dtype=np.float64)
+                        if win_t0 is not None and win_t1 is not None:
+                            if t_mid < win_t0 or t_mid > win_t1:
+                                continue
+                        filtered = _filter_scan_xyz(
+                            xyz, max_points_per_scan, pt_dt=raw_dt
+                        )
+                        if filtered is None:
+                            continue
+                        pts, pt_dt = filtered
                         scans_xyz.append(pts)
+                        scans_pt_dt.append(pt_dt)
                         scans_t_mid.append(t_mid)
                         continue
                     msg = rec.decode_message(topic, payload)
@@ -171,6 +201,9 @@ def _read_segment_scans_and_imu(
                     if not imu_frame:
                         imu_frame = str(getattr(hdr, "frame_id", "") or "imu")
                     t_s = _extract_msg_timestamp_s(msg, rec_ns)
+                    if win_t0 is not None and win_t1 is not None:
+                        if t_s < win_t0 - 0.15 or t_s > win_t1 + 0.15:
+                            continue
                     p = imu_payload(msg)
                     w, a = p.angular_velocity, p.linear_acceleration
                     imu_rows.append(
@@ -187,17 +220,23 @@ def _read_segment_scans_and_imu(
                 elif topic == lidar_topic and hasattr(msg, "point"):
                     if not lidar_frame:
                         lidar_frame = str(getattr(msg, "frame_id", "") or "lidar")
+                    t_mid = _extract_msg_timestamp_s(msg, rec_ns) - 0.05
+                    if win_t0 is not None and win_t1 is not None:
+                        if t_mid < win_t0 or t_mid > win_t1:
+                            continue
                     raw_pts = list(msg.point)
                     if not raw_pts:
                         continue
                     xyz = np.array(
                         [[pt.x, pt.y, pt.z] for pt in raw_pts], dtype=np.float64
                     )
-                    pts = _filter_scan_xyz(xyz, max_points_per_scan)
-                    if pts is None:
+                    filtered = _filter_scan_xyz(xyz, max_points_per_scan)
+                    if filtered is None:
                         continue
+                    pts, pt_dt = filtered
                     scans_xyz.append(pts)
-                    scans_t_mid.append(_extract_msg_timestamp_s(msg, rec_ns) - 0.05)
+                    scans_pt_dt.append(pt_dt)
+                    scans_t_mid.append(t_mid)
 
     imu_arr = np.asarray(imu_rows, dtype=np.float64)
     order_i = np.argsort(imu_arr[:, 0])
@@ -208,6 +247,7 @@ def _read_segment_scans_and_imu(
     order_s = np.argsort(scans_t_mid)
     scans_t_mid = [scans_t_mid[i] for i in order_s]
     scans_xyz = [scans_xyz[i] for i in order_s]
+    scans_pt_dt = [scans_pt_dt[i] for i in order_s]
 
     return {
         "lidar_frame": lidar_frame or "lidar",
@@ -217,6 +257,7 @@ def _read_segment_scans_and_imu(
         "imu_a": imu_arr[:, 4:7],
         "scan_t": np.asarray(scans_t_mid, dtype=np.float64),
         "scans_xyz": scans_xyz,
+        "scans_pt_dt": scans_pt_dt,
     }
 
 
@@ -227,19 +268,24 @@ def _read_canonical_scans_and_imu(
 ) -> dict[str, Any]:
     ds = load_dataset(dataset_path)
     scans_xyz: list[np.ndarray] = []
+    scans_pt_dt: list[np.ndarray] = []
     scan_t: list[float] = []
     for idx in range(len(ds.lidar.scan_timestamps_ns)):
         s, e = int(ds.lidar.scan_offsets[idx]), int(ds.lidar.scan_offsets[idx + 1])
-        pts = _filter_scan_xyz(
-            ds.lidar.xyz[s:e].astype(np.float64), max_points_per_scan
+        pt_t_raw = ds.lidar.point_time_s[s:e].astype(np.float64)
+        med_dt = float(np.median(pt_t_raw)) if len(pt_t_raw) else 0.05
+        filtered = _filter_scan_xyz(
+            ds.lidar.xyz[s:e].astype(np.float64),
+            max_points_per_scan,
+            pt_dt=pt_t_raw - med_dt,
         )
-        if pts is None:
+        if filtered is None:
             continue
+        pts, pt_dt = filtered
         t_start = float(ds.lidar.scan_timestamps_ns[idx]) * 1e-9
-        pt_dt = ds.lidar.point_time_s[s:e]
-        t_mid = t_start + (float(np.median(pt_dt)) if len(pt_dt) else 0.05)
         scans_xyz.append(pts)
-        scan_t.append(t_mid)
+        scans_pt_dt.append(pt_dt)
+        scan_t.append(t_start + med_dt)
     return {
         "lidar_frame": ds.lidar.frame_id or "lidar",
         "imu_frame": ds.imu.frame_id or "imu",
@@ -248,6 +294,7 @@ def _read_canonical_scans_and_imu(
         "imu_a": ds.imu.linear_acceleration.astype(np.float64),
         "scan_t": np.asarray(scan_t, dtype=np.float64),
         "scans_xyz": scans_xyz,
+        "scans_pt_dt": scans_pt_dt,
     }
 
 
@@ -256,6 +303,7 @@ def _run_scan_to_submap_odometry(
     scans_xyz: list[np.ndarray],
     *,
     voxel_m: float = 0.35,
+    imu_rot_deltas: list[np.ndarray] | None = None,
 ) -> dict[str, np.ndarray]:
     """Deterministic Open3D scan-to-local-submap point-to-plane ICP odometry."""
     import open3d as o3d
@@ -268,6 +316,8 @@ def _run_scan_to_submap_odometry(
     poses[0] = np.eye(4, dtype=np.float64)
     fitness_arr = np.ones(n_scans, dtype=np.float64)
     rmse_arr = np.zeros(n_scans, dtype=np.float64)
+    dt_med = float(np.median(np.diff(scan_t))) if n_scans > 1 else 0.1
+    max_step_m = max(1.0, dt_med * 15.0)
 
     def _to_pcd(pts: np.ndarray):
         pcd = o3d.geometry.PointCloud()
@@ -292,6 +342,11 @@ def _run_scan_to_submap_odometry(
             fitness_arr[idx] = 0.0
             continue
         init_pose = poses[idx - 1] @ delta_prev
+        if imu_rot_deltas is not None and idx - 1 < len(imu_rot_deltas):
+            init_pose = init_pose.copy()
+            init_pose[:3, :3] = _project_so3(
+                poses[idx - 1, :3, :3] @ imu_rot_deltas[idx - 1]
+            )
         reg_coarse = o3d.pipelines.registration.registration_icp(
             src,
             submap,
@@ -311,8 +366,8 @@ def _run_scan_to_submap_odometry(
         T_curr = np.array(reg_fine.transformation, dtype=np.float64, copy=True)
         T_curr[:3, :3] = _project_so3(T_curr[:3, :3])
         step_m = float(np.linalg.norm(T_curr[:3, 3] - poses[idx - 1, :3, 3]))
-        if reg_fine.fitness < 0.25 or step_m > 2.5:
-            T_curr = poses[idx - 1] @ delta_prev
+        if reg_fine.fitness < 0.25 or step_m > max_step_m:
+            T_curr = init_pose.copy()
         delta_prev = np.linalg.inv(poses[idx - 1]) @ T_curr
         poses[idx] = T_curr
         fitness_arr[idx] = float(reg_fine.fitness)
@@ -350,6 +405,7 @@ def _run_scan_to_submap_odometry(
                 rotvecs[i] = alt
 
     sg_win = min(9, n_scans if n_scans % 2 == 1 else n_scans - 1)
+    sg_v_win = min(5, n_scans if n_scans % 2 == 1 else n_scans - 1)
     if sg_win >= 5:
         pos_smooth = savgol_filter(
             poses[:, :3, 3],
@@ -360,8 +416,8 @@ def _run_scan_to_submap_odometry(
             mode="interp",
         )
         vel_w = savgol_filter(
-            poses[:, :3, 3],
-            window_length=sg_win,
+            pos_smooth,
+            window_length=sg_v_win,
             polyorder=2,
             deriv=1,
             delta=dt_s,
@@ -369,7 +425,7 @@ def _run_scan_to_submap_odometry(
             mode="interp",
         )
         acc_w = savgol_filter(
-            poses[:, :3, 3],
+            pos_smooth,
             window_length=sg_win,
             polyorder=2,
             deriv=2,
@@ -707,11 +763,11 @@ def _solve_multi_segment_joint(
     g_W_inits: list[np.ndarray] = []
     g_W_bases: list[np.ndarray] = []
     imu_w_smoothed: list[np.ndarray] = []
+    imu_a_smoothed: list[np.ndarray] = []
     imu_w_grad: list[np.ndarray] = []
     g_mag = (
         float(np.linalg.norm(static_anchors[0]["gravity_imu"]))
-        if static_anchors
-        and np.linalg.norm(static_anchors[0]["gravity_imu"]) > 7.0
+        if static_anchors and np.linalg.norm(static_anchors[0]["gravity_imu"]) > 7.0
         else 9.81
     )
     for seg in dyn_states:
@@ -720,12 +776,12 @@ def _solve_multi_segment_joint(
         )
         seg_windows.append(wins)
         w_sm = _zero_phase_smooth(seg["imu_w"], window=7)
+        a_sm = _zero_phase_smooth(seg["imu_a"], window=7)
         dt_i = (
-            float(np.median(np.diff(seg["imu_t"])))
-            if len(seg["imu_t"]) > 1
-            else 0.01
+            float(np.median(np.diff(seg["imu_t"]))) if len(seg["imu_t"]) > 1 else 0.01
         )
         imu_w_smoothed.append(w_sm)
+        imu_a_smoothed.append(a_sm)
         imu_w_grad.append(np.gradient(w_sm, max(1e-4, dt_i), axis=0))
         a_mean_i = np.median(seg["imu_a"], axis=0)
         g_w0 = seg["lid_R"][0] @ (R_LI_init.T @ (-a_mean_i))
@@ -778,7 +834,7 @@ def _solve_multi_segment_joint(
 
     R_base = R_LI_init.copy()
     sol = None
-    for _ in range(2):
+    for outer in range(6):
         _, _, tau_ref, per_seg_ref = _unpack(x_curr, R_base)
         precomp: list[dict[str, Any]] = []
         for k, seg in enumerate(dyn_states):
@@ -803,7 +859,7 @@ def _solve_multi_segment_joint(
                 Jbg = np.zeros((len(wins), 3, 3), dtype=np.float64)
                 jtau = np.zeros((len(wins), 3), dtype=np.float64)
                 for wi, win in enumerate(wins):
-                    _, dv_c, jb_a, jb_g, jt_c = _integrate_imu_dv_with_jac(
+                    dR_c, dv_c, jb_a, jb_g, _ = _integrate_imu_dv_with_jac(
                         seg["imu_t"],
                         seg["imu_w"],
                         seg["imu_a"],
@@ -813,10 +869,38 @@ def _solve_multi_segment_joint(
                         bg_ref,
                         ba_ref,
                     )
+                    # Evaluate j_tau on smoothed endpoints to avoid vibration damping
+                    f0_s = (
+                        _interp_vec3(
+                            seg["imu_t"],
+                            imu_a_smoothed[k],
+                            np.array([win["t0"] + tau_ref]),
+                            require_within_bounds=False,
+                        )[0]
+                        - ba_ref
+                    )
+                    f1_s = (
+                        _interp_vec3(
+                            seg["imu_t"],
+                            imu_a_smoothed[k],
+                            np.array([win["t1"] + tau_ref]),
+                            require_within_bounds=False,
+                        )[0]
+                        - ba_ref
+                    )
+                    w0_s = (
+                        _interp_vec3(
+                            seg["imu_t"],
+                            imu_w_smoothed[k],
+                            np.array([win["t0"] + tau_ref]),
+                            require_within_bounds=False,
+                        )[0]
+                        - bg_ref
+                    )
                     dv0[wi] = dv_c
                     Jba[wi] = jb_a
                     Jbg[wi] = jb_g
-                    jtau[wi] = jt_c
+                    jtau[wi] = dR_c @ f1_s - f0_s - np.cross(w0_s, dv_c)
                 R_WL0 = np.asarray([w["R_WL0"] for w in wins], dtype=np.float64)
                 R_WL1 = np.asarray([w["R_WL1"] for w in wins], dtype=np.float64)
                 v_WL0 = np.asarray([w["v_WL0"] for w in wins], dtype=np.float64)
@@ -903,6 +987,7 @@ def _solve_multi_segment_joint(
                 chunks.append(math.sqrt(lam) * (t_IL[:2] - t_IL_init[:2]))
             return np.concatenate(chunks)
 
+        prev_t = x_curr[3:6].copy()
         sol = least_squares(
             _residuals,
             x_curr,
@@ -912,8 +997,13 @@ def _solve_multi_segment_joint(
             max_nfev=80,
         )
         R_base = _project_so3(Rot.from_rotvec(sol.x[0:3]).as_matrix() @ R_base)
+        dt_step = float(np.linalg.norm(sol.x[3:6] - prev_t))
+        dtau_step = abs(float(sol.x[6]) - tau_ref) if has_free_tau else 0.0
+        drot_step = float(np.linalg.norm(sol.x[0:3]))
         x_curr = sol.x.copy()
         x_curr[0:3] = 0.0
+        if outer >= 1 and dtau_step < 3e-4 and dt_step < 1e-3 and drot_step < 1e-3:
+            break
 
     assert sol is not None
     R_LI_opt, t_IL_opt, tau_opt, per_seg_opt = _unpack(x_curr, R_base)
@@ -931,8 +1021,7 @@ def _solve_multi_segment_joint(
     H_nn = H[g_dim:, g_dim:]
     if H_nn.size > 0:
         H_marg = (
-            H_gg
-            - H_gn @ np.linalg.pinv(H_nn + 1e-6 * np.eye(H_nn.shape[0])) @ H_gn.T
+            H_gg - H_gn @ np.linalg.pinv(H_nn + 1e-6 * np.eye(H_nn.shape[0])) @ H_gn.T
         )
     else:
         H_marg = H_gg
@@ -941,9 +1030,7 @@ def _solve_multi_segment_joint(
         float(math.degrees(math.sqrt(max(0.0, cov_g[i, i])))) for i in range(3)
     ]
     std_t_m = [float(math.sqrt(max(0.0, cov_g[i, i]))) for i in range(3, 6)]
-    std_tau_ms = (
-        float(math.sqrt(max(0.0, cov_g[6, 6])) * 1e3) if has_free_tau else 0.0
-    )
+    std_tau_ms = float(math.sqrt(max(0.0, cov_g[6, 6])) * 1e3) if has_free_tau else 0.0
 
     return {
         "T_I_L": T_I_L,
@@ -1034,9 +1121,16 @@ def _evaluate_holdout_segment(
     dv_null_rmse = (
         float(np.sqrt(np.mean(np.square(dv_null_errs)))) if dv_null_errs else 0.0
     )
+    dv_cal_med = float(np.median(dv_cal_errs)) if dv_cal_errs else 0.0
+    dv_null_med = float(np.median(dv_null_errs)) if dv_null_errs else 0.0
     dv_improve_pct = (
         float(100.0 * (dv_null_rmse - dv_cal_rmse) / dv_null_rmse)
         if dv_null_rmse > 1e-6
+        else 0.0
+    )
+    dv_med_improve_pct = (
+        float(100.0 * (dv_null_med - dv_cal_med) / dv_null_med)
+        if dv_null_med > 1e-6
         else 0.0
     )
 
@@ -1164,6 +1258,9 @@ def _evaluate_holdout_segment(
         "vel_preint_rmse_calibrated_m_s": round(dv_cal_rmse, 4),
         "vel_preint_rmse_zero_lever_m_s": round(dv_null_rmse, 4),
         "vel_preint_improvement_pct": round(dv_improve_pct, 2),
+        "vel_preint_median_err_calibrated_m_s": round(dv_cal_med, 4),
+        "vel_preint_median_err_zero_lever_m_s": round(dv_null_med, 4),
+        "vel_preint_median_improvement_pct": round(dv_med_improve_pct, 2),
         "deskew_wall_thickness_calibrated_cm": wall_sigma_cal_cm,
         "deskew_wall_thickness_zero_lever_cm": wall_sigma_zero_cm,
         "_plot_data": {
@@ -1636,6 +1733,187 @@ def _write_calibration_review_artifacts(
     return md_path, html_path
 
 
+def _deskew_scans_and_refine_odom(
+    dyn_state: dict[str, Any],
+    *,
+    record_files: list[str],
+    canonical_path: Path | None,
+    lidar_topic: str,
+    imu_topic: str,
+    R_LI: np.ndarray,
+    tau_s: float,
+    bg_0: np.ndarray,
+    voxel_m: float = 0.35,
+    max_points_per_scan: int = 4500,
+    time_window_s: tuple[float, float] | None = None,
+    cache_dir: Path | None = None,
+    keep_scans: bool = True,
+) -> dict[str, Any]:
+    """Point-wise IMU scan deskewing + IMU-rotation-seeded ICP odometry."""
+    key_files = [str(canonical_path)] if canonical_path is not None else record_files
+    win_tag = (
+        f"|{time_window_s[0]:.3f}-{time_window_s[1]:.3f}"
+        if time_window_s is not None
+        else ""
+    )
+    rpy_tag = "_".join(
+        f"{int(round(a))}" for a in Rot.from_matrix(R_LI).as_euler("xyz", degrees=True)
+    )
+    tau_tag = int(round(tau_s * 1e2))
+    key = _files_cache_key(
+        key_files,
+        f"{lidar_topic}|{imu_topic}|{voxel_m:.4f}{win_tag}|{rpy_tag}|{tau_tag}|dsk1",
+    )
+    npz_path = (cache_dir / f"dsk_{key}.npz") if cache_dir else None
+    if npz_path and npz_path.is_file():
+        with np.load(npz_path, allow_pickle=False) as z:
+            scans_xyz = None
+            if keep_scans and "scan_offsets" in z and "scan_points" in z:
+                offs = np.asarray(z["scan_offsets"], dtype=np.int64)
+                pts = np.asarray(z["scan_points"], dtype=np.float64)
+                scans_xyz = [pts[int(a) : int(b)] for a, b in zip(offs[:-1], offs[1:])]
+            return {
+                **dyn_state,
+                "lid_t": np.asarray(z["lid_t"], dtype=np.float64),
+                "lid_R": np.asarray(z["lid_R"], dtype=np.float64),
+                "lid_p": np.asarray(z["lid_p"], dtype=np.float64),
+                "lid_v": np.asarray(z["lid_v"], dtype=np.float64),
+                "lid_a_w": np.asarray(z["lid_a_w"], dtype=np.float64),
+                "lid_w": np.asarray(z["lid_w"], dtype=np.float64),
+                "dt_med": np.asarray(z["dt_med"], dtype=np.float64),
+                "scans_xyz": scans_xyz,
+                "scans_pt_dt": None,
+                "deskew_refined": True,
+            }
+
+    read_max = min(max_points_per_scan, 4500)
+    raw_d = None
+    if dyn_state.get("scans_pt_dt") is not None and dyn_state.get("scans_xyz"):
+        scans_raw = dyn_state["scans_xyz"]
+        scans_dt = dyn_state["scans_pt_dt"]
+        scan_t = dyn_state["lid_t"]
+    elif canonical_path is not None:
+        raw_d = _read_canonical_scans_and_imu(
+            canonical_path, max_points_per_scan=read_max
+        )
+        scans_raw, scans_dt, scan_t = (
+            raw_d["scans_xyz"],
+            raw_d["scans_pt_dt"],
+            raw_d["scan_t"],
+        )
+    else:
+        raw_d = _read_segment_scans_and_imu(
+            record_files,
+            lidar_topic,
+            imu_topic,
+            max_points_per_scan=read_max,
+            time_window_s=time_window_s,
+        )
+        scans_raw, scans_dt, scan_t = (
+            raw_d["scans_xyz"],
+            raw_d["scans_pt_dt"],
+            raw_d["scan_t"],
+        )
+
+    del raw_d
+    gc_needed = len(scans_raw) > 200
+    imu_t = dyn_state["imu_t"]
+    imu_w_sm = _zero_phase_smooth(dyn_state["imu_w"], window=7) - bg_0
+    w_i_scans = _interp_vec3(
+        imu_t, imu_w_sm, scan_t + tau_s, require_within_bounds=False
+    )
+    w_l_scans = w_i_scans @ R_LI
+
+    lid_t_prev = dyn_state["lid_t"]
+    v_wl_at_t = np.column_stack(
+        [np.interp(scan_t, lid_t_prev, dyn_state["lid_v"][:, ax]) for ax in range(3)]
+    )
+    deskewed_scans: list[np.ndarray] = []
+    imu_rot_deltas: list[np.ndarray] = []
+    for idx in range(len(scans_raw)):
+        pts = scans_raw[idx]
+        dts = scans_dt[idx]
+        k_prev = int(np.argmin(np.abs(lid_t_prev - scan_t[idx])))
+        v_l = dyn_state["lid_R"][k_prev].T @ v_wl_at_t[idx]
+        w_l = w_l_scans[idx]
+        if float(np.max(np.abs(dts))) > 1e-4 and len(pts) > 0:
+            # Rodrigues rotation of each point back to scan midpoint t_mid
+            ang = np.linalg.norm(w_l) * dts
+            if float(np.linalg.norm(w_l)) > 1e-6:
+                u = w_l / float(np.linalg.norm(w_l))
+                uxp = np.cross(u, pts)
+                udotp = (pts @ u)[:, None] * u[None, :]
+                ca = np.cos(ang)[:, None]
+                sa = np.sin(ang)[:, None]
+                p_rot = pts * ca + uxp * sa + udotp * (1.0 - ca)
+            else:
+                p_rot = pts
+            pts_dsk = p_rot + np.outer(dts, v_l)
+        else:
+            pts_dsk = pts
+        deskewed_scans.append(pts_dsk)
+        if idx > 0:
+            t_a = float(scan_t[idx - 1]) + tau_s
+            t_b = float(scan_t[idx]) + tau_s
+            grid = np.linspace(t_a, t_b, 12)
+            wg = _interp_vec3(imu_t, imu_w_sm, grid, require_within_bounds=False)
+            R_inc = np.eye(3, dtype=np.float64)
+            for k in range(len(grid) - 1):
+                R_inc = (
+                    R_inc
+                    @ Rot.from_rotvec(
+                        0.5 * (wg[k] + wg[k + 1]) * (grid[k + 1] - grid[k])
+                    ).as_matrix()
+                )
+            imu_rot_deltas.append(_project_so3(R_LI.T @ R_inc @ R_LI))
+
+    odom = _run_scan_to_submap_odometry(
+        scan_t,
+        deskewed_scans,
+        voxel_m=voxel_m,
+        imu_rot_deltas=imu_rot_deltas,
+    )
+    compact_scans = [
+        sc_pts[:: max(1, len(sc_pts) // 4000)].astype(np.float64)
+        for sc_pts in deskewed_scans
+    ]
+    del scans_raw, scans_dt, deskewed_scans
+    if gc_needed:
+        import gc
+
+        gc.collect()
+    refined = {
+        **dyn_state,
+        **odom,
+        "scans_xyz": compact_scans if keep_scans else None,
+        "scans_pt_dt": None,
+        "deskew_refined": True,
+    }
+    if npz_path is not None:
+        npz_path.parent.mkdir(parents=True, exist_ok=True)
+        offs = [0]
+        chunks = []
+        for sub_pts in compact_scans:
+            sub_f32 = sub_pts.astype(np.float32)
+            chunks.append(sub_f32)
+            offs.append(offs[-1] + len(sub_f32))
+        np.savez(
+            npz_path,
+            lid_t=refined["lid_t"],
+            lid_R=refined["lid_R"],
+            lid_p=refined["lid_p"],
+            lid_v=refined["lid_v"],
+            lid_a_w=refined["lid_a_w"],
+            lid_w=refined["lid_w"],
+            dt_med=refined["dt_med"],
+            scan_offsets=np.asarray(offs, dtype=np.int64),
+            scan_points=(
+                np.vstack(chunks) if chunks else np.zeros((0, 3), dtype=np.float32)
+            ),
+        )
+    return refined
+
+
 def _load_or_build_segment_bundle(
     *,
     sid: str,
@@ -1647,11 +1925,17 @@ def _load_or_build_segment_bundle(
     imu_topic: str,
     cfg: SegmentedCalibrationConfig,
     cache_dir: Path | None,
+    time_window_s: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Load cached segment states/odometry or extract and cache on first run."""
     key_files = [str(canonical_path)] if canonical_path is not None else record_files
+    win_tag = (
+        f"|{time_window_s[0]:.3f}-{time_window_s[1]:.3f}"
+        if time_window_s is not None
+        else ""
+    )
     key = _files_cache_key(
-        key_files, f"{lidar_topic}|{imu_topic}|{cfg.odom_voxel_m:.4f}"
+        key_files, f"{lidar_topic}|{imu_topic}|{cfg.odom_voxel_m:.4f}{win_tag}|v2"
     )
     npz_path = (cache_dir / f"seg_{key}.npz") if cache_dir else None
     meta_path = (cache_dir / f"seg_{key}.yaml") if cache_dir else None
@@ -1660,12 +1944,16 @@ def _load_or_build_segment_bundle(
         meta = yaml.safe_load(meta_path.read_text()) or {}
         with np.load(npz_path, allow_pickle=False) as z:
             scans_xyz = None
+            scans_pt_dt = None
             if "scan_offsets" in z and "scan_points" in z:
                 offs = np.asarray(z["scan_offsets"], dtype=np.int64)
                 pts = np.asarray(z["scan_points"], dtype=np.float64)
-                scans_xyz = [
-                    pts[int(a) : int(b)] for a, b in zip(offs[:-1], offs[1:])
-                ]
+                scans_xyz = [pts[int(a) : int(b)] for a, b in zip(offs[:-1], offs[1:])]
+                if "scan_pt_dt" in z:
+                    dts = np.asarray(z["scan_pt_dt"], dtype=np.float64)
+                    scans_pt_dt = [
+                        dts[int(a) : int(b)] for a, b in zip(offs[:-1], offs[1:])
+                    ]
             dyn_state = None
             if "lid_t" in z and len(z["lid_t"]) > 0:
                 dyn_state = {
@@ -1682,15 +1970,14 @@ def _load_or_build_segment_bundle(
                     "lid_w": np.asarray(z["lid_w"], dtype=np.float64),
                     "dt_med": np.asarray(z["dt_med"], dtype=np.float64),
                     "scans_xyz": scans_xyz,
+                    "scans_pt_dt": scans_pt_dt,
                 }
             static_anchor = None
             if "gravity_imu" in z and len(z["gravity_imu"]) == 3:
                 static_anchor = {
                     "segment_id": sid,
                     "gravity_imu": np.asarray(z["gravity_imu"], dtype=np.float64),
-                    "ground_normals": np.asarray(
-                        z["ground_normals"], dtype=np.float64
-                    ),
+                    "ground_normals": np.asarray(z["ground_normals"], dtype=np.float64),
                 }
             return {
                 "lidar_frame": meta.get("lidar_frame", "lidar"),
@@ -1714,6 +2001,7 @@ def _load_or_build_segment_bundle(
             lidar_topic,
             imu_topic,
             max_points_per_scan=cfg.odom_max_points_per_scan,
+            time_window_s=time_window_s,
         )
 
     bg_sample = None
@@ -1765,6 +2053,7 @@ def _load_or_build_segment_bundle(
             "imu_w": raw_data["imu_w"],
             "imu_a": raw_data["imu_a"],
             "scans_xyz": raw_data["scans_xyz"],
+            "scans_pt_dt": raw_data.get("scans_pt_dt"),
             **odom,
         }
 
@@ -1793,15 +2082,21 @@ def _load_or_build_segment_bundle(
             )
             offs = [0]
             chunks = []
-            for sc_pts in dyn_state["scans_xyz"]:
+            dt_chunks = []
+            dts_src = dyn_state.get("scans_pt_dt")
+            for idx_sc, sc_pts in enumerate(dyn_state["scans_xyz"]):
                 step_c = max(1, len(sc_pts) // 4000)
                 sub_pts = sc_pts[::step_c].astype(np.float32)
                 chunks.append(sub_pts)
+                if dts_src is not None and idx_sc < len(dts_src):
+                    dt_chunks.append(dts_src[idx_sc][::step_c].astype(np.float32))
                 offs.append(offs[-1] + len(sub_pts))
             arrays_to_save["scan_offsets"] = np.asarray(offs, dtype=np.int64)
             arrays_to_save["scan_points"] = (
                 np.vstack(chunks) if chunks else np.zeros((0, 3), dtype=np.float32)
             )
+            if dt_chunks:
+                arrays_to_save["scan_pt_dt"] = np.concatenate(dt_chunks)
         np.savez(npz_path, **arrays_to_save)
         meta_path.write_text(
             yaml.safe_dump(
@@ -1857,6 +2152,7 @@ def calibrate_segments(
         imu_topic=cfg.imu_topic,
         pose_topic=cfg.pose_topic,
         initial_R_LI=initial_R_LI,
+        recover_gap_windows=cfg.recover_gap_windows,
     )
     with tempfile.TemporaryDirectory(prefix="l2i-cal-seg-") as tmp_root:
         kind, items = _discover_inputs(inputs, Path(tmp_root))
@@ -1937,7 +2233,8 @@ def calibrate_segments(
                 continue
 
             if kind == "record":
-                matched = by_id.get(sid) or by_files.get(
+                lookup_id = seg_meta.get("parent_segment_id", sid)
+                matched = by_id.get(lookup_id) or by_files.get(
                     tuple(sorted(seg_meta["source_files"]))
                 )
                 if matched is None:
@@ -1950,6 +2247,8 @@ def calibrate_segments(
                     continue
                 rec_files_arg = []
 
+            tw = seg_meta.get("time_window_s")
+            tw_arg = (float(tw[0]), float(tw[1])) if tw else None
             bundle = _load_or_build_segment_bundle(
                 sid=sid,
                 classification=seg_meta["classification"],
@@ -1960,6 +2259,7 @@ def calibrate_segments(
                 imu_topic=i_topic,
                 cfg=cfg,
                 cache_dir=cache_dir,
+                time_window_s=tw_arg,
             )
             lidar_frame_out = bundle["lidar_frame"]
             imu_frame_out = bundle["imu_frame"]
@@ -2170,12 +2470,10 @@ def calibrate_segments(
                 _rotation_error_deg(mat_ext[:3, :3], nominal["R_LI"]), 4
             ),
             "rpy_diff_deg": [
-                round(float(a - b), 4)
-                for a, b in zip(nominal["rpy_xyz_deg"], ext_rpy)
+                round(float(a - b), 4) for a, b in zip(nominal["rpy_xyz_deg"], ext_rpy)
             ],
             "translation_diff_xyz_m": [
-                round(float(a - b), 4)
-                for a, b in zip(nominal["T_LI"], mat_ext[:3, 3])
+                round(float(a - b), 4) for a, b in zip(nominal["T_LI"], mat_ext[:3, 3])
             ],
             "planar_translation_diff_m": round(
                 float(np.linalg.norm(nominal["T_LI"][:2] - mat_ext[:2, 3])), 4

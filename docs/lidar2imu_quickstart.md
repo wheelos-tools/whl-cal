@@ -428,6 +428,20 @@ python3 -m lidar2imu.cli calibrate-segments \
   --t-z-prior-m 0.48
 ```
 
+For dual-LiDAR vehicles (especially center-IMU counter-steering rigs), run the
+joint `2 × L2I + L2L` segmented pipeline (`calibrate-dual-segments`) with gap
+recovery, common-mode vs differential uncertainty decomposition, colored `.pcd`
+exports, and 4-panel visual diagnostics (`fig1..fig4` +
+`diagnostics/dual_calibration_review.html`; pass `--deskew-refine` when extreme
+yaw rates distort individual scans):
+
+```bash
+python3 -m lidar2imu.cli calibrate-dual-segments \
+  --input /path/to/segmented_bags_or_zip \
+  --l2l-extrinsic-yaml /path/to/left_front_right_back_extrinsics.yaml \
+  --output-dir outputs/gril/dual_segmented_calib
+```
+
 ## 5. Review outputs
 
 ```text

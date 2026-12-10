@@ -26,6 +26,10 @@ from lidar2imu.algorithms.segmented_calib import (
     SegmentedCalibrationConfig,
     calibrate_segments,
 )
+from lidar2imu.algorithms.segmented_dual_calib import (
+    SegmentedDualCalibrationConfig,
+    calibrate_dual_segments,
+)
 from lidar2imu.dataset_io import load_dataset, write_dataset
 from lidar2imu.evaluation import write_input_contract
 from lidar2imu.evaluation.abtest import build_abtest_report, write_abtest_report
@@ -760,6 +764,70 @@ def _add_calibrate_segments(subparsers) -> None:
     parser.set_defaults(handler=_calibrate_segments)
 
 
+def _calibrate_dual_segments(args: argparse.Namespace) -> None:
+    cfg = SegmentedDualCalibrationConfig(
+        lidar_a_topic=args.lidar_a_topic,
+        lidar_b_topic=args.lidar_b_topic,
+        imu_topic=args.imu_topic,
+        pose_topic=args.pose_topic,
+        l2l_extrinsic_yaml=args.l2l_extrinsic_yaml,
+        l2l_dir=args.l2l_dir,
+        l2l_rot_sigma_deg=args.l2l_rot_sigma_deg,
+        l2l_trans_sigma_m=args.l2l_trans_sigma_m,
+        holdout_segment=args.holdout_segment,
+        t_z_prior_a_m=args.t_z_prior_a_m,
+        t_z_prior_b_m=args.t_z_prior_b_m,
+        t_z_prior_sigma_m=args.t_z_prior_sigma_m,
+        odom_voxel_m=args.odom_voxel_m,
+        recover_gap_windows=not args.no_recover_gaps,
+        deskew_refine=args.deskew_refine,
+        run_loso=not args.skip_loso,
+        cache_dir_a=args.cache_dir_a,
+        cache_dir_b=args.cache_dir_b,
+    )
+    calibrate_dual_segments(list(args.input), args.output_dir, cfg)
+    print(args.output_dir / "dual_segmented_calibration_report.yaml")
+    print(args.output_dir / "dual_calibration_summary.md")
+    print(args.output_dir / "diagnostics" / "dual_calibration_review.html")
+
+
+def _add_calibrate_dual_segments(subparsers) -> None:
+    parser = subparsers.add_parser(
+        "calibrate-dual-segments",
+        help=(
+            "Run joint 2xL2I+L2L segmented dual-LiDAR calibration with "
+            "gap recovery, IMU scan deskewing, PCDs, and visual diagnostics"
+        ),
+    )
+    parser.add_argument("--input", type=Path, action="append", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--lidar-a-topic",
+        default="/apollo/sensor/vanjeelidar/left_front/PointCloud2",
+    )
+    parser.add_argument(
+        "--lidar-b-topic",
+        default="/apollo/sensor/vanjeelidar/right_back/PointCloud2",
+    )
+    parser.add_argument("--imu-topic")
+    parser.add_argument("--pose-topic", default="/apollo/localization/pose")
+    parser.add_argument("--l2l-extrinsic-yaml", type=Path)
+    parser.add_argument("--l2l-dir", type=Path)
+    parser.add_argument("--l2l-rot-sigma-deg", type=float, default=0.25)
+    parser.add_argument("--l2l-trans-sigma-m", type=float, default=0.025)
+    parser.add_argument("--holdout-segment")
+    parser.add_argument("--t-z-prior-a-m", type=float)
+    parser.add_argument("--t-z-prior-b-m", type=float)
+    parser.add_argument("--t-z-prior-sigma-m", type=float, default=0.04)
+    parser.add_argument("--odom-voxel-m", type=float, default=0.35)
+    parser.add_argument("--cache-dir-a", type=Path)
+    parser.add_argument("--cache-dir-b", type=Path)
+    parser.add_argument("--no-recover-gaps", action="store_true")
+    parser.add_argument("--deskew-refine", action="store_true")
+    parser.add_argument("--skip-loso", action="store_true")
+    parser.set_defaults(handler=_calibrate_dual_segments)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Prepare and compare ROS-independent GRIL migration inputs"
@@ -780,6 +848,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_calibrate_dual_joint(subparsers)
     _add_screen_segments(subparsers)
     _add_calibrate_segments(subparsers)
+    _add_calibrate_dual_segments(subparsers)
     reference = subparsers.add_parser(
         "reference-info", help="Print the frozen ROS-GRIL reference identity"
     )
