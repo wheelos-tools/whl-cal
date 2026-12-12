@@ -36,6 +36,7 @@ try:
 except ImportError:
     o3d = None
 
+from lidar2lidar import apollo_flatbuffer_messages as flat_messages
 from lidar2lidar.record_adapter import Record, ensure_record_available
 
 
@@ -94,11 +95,82 @@ def discover_record_files(input_path: str) -> list[str]:
     return sorted(str(child) for child in path.iterdir() if child.is_file())
 
 
+def _recording_scene_id(path: Path) -> str:
+    name = path.name
+    if path.suffix and path.suffix[1:].isdigit():
+        name = path.stem
+    if name.endswith(".record"):
+        name = name[:-7]
+    return name
+
+
+def group_record_scenes(input_path: str) -> list[dict]:
+    """Group record files into scenes while keeping split shards together."""
+    path = Path(input_path)
+    if path.is_file():
+        files = discover_record_files(str(path))
+        return [{"scene_id": _recording_scene_id(path), "record_files": files}]
+    if not path.is_dir():
+        raise FileNotFoundError(f"Record path not found: {input_path}")
+
+    direct_records = sorted(
+        child
+        for child in path.iterdir()
+        if child.is_file() and (".record." in child.name or child.suffix == ".record")
+    )
+    if direct_records:
+        grouped: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for child in direct_records:
+            stem = (
+                child.stem
+                if (child.suffix and child.suffix[1:].isdigit())
+                else child.name
+            )
+            grouped[(str(child.parent), stem)].append(str(child))
+        return [
+            {
+                "scene_id": _recording_scene_id(Path(files[0])),
+                "record_files": sorted(files),
+            }
+            for (_, _), files in sorted(grouped.items())
+        ]
+
+    # Check immediate subdirectories if no direct records exist
+    sub_scenes: list[dict] = []
+    for subdir in sorted(p for p in path.iterdir() if p.is_dir()):
+        sub_records = sorted(
+            child
+            for child in subdir.iterdir()
+            if child.is_file()
+            and (".record." in child.name or child.suffix == ".record")
+        )
+        if sub_records:
+            sub_scenes.append(
+                {
+                    "scene_id": subdir.name,
+                    "record_files": [str(c) for c in sub_records],
+                }
+            )
+    if sub_scenes:
+        return sub_scenes
+
+    files = discover_record_files(str(path))
+    return [{"scene_id": path.name, "record_files": files}]
+
+
 def list_topics(record_files: Iterable[str]) -> dict[str, int]:
     ensure_record_available()
     counts: Counter[str] = Counter()
     for record_file in record_files:
         with Record(record_file) as record:
+            py_reader = getattr(getattr(record, "_impl", None), "_py_reader", None)
+            channels = getattr(py_reader, "channels", None)
+            if isinstance(channels, dict) and channels:
+                for channel, info in channels.items():
+                    count = int(getattr(info, "message_number", 0))
+                    if count > 0:
+                        counts[str(channel)] += count
+                continue
             for channel, _, _, _ in record.read_raw_messages():
                 counts[channel] += 1
     return dict(counts.most_common())
@@ -296,6 +368,27 @@ def pointcloud_protobuf_xyz_array(payload_bytes: bytes) -> np.ndarray:
     return np.asarray(points, dtype=np.float64)
 
 
+def _raw_pointcloud_meta(
+    record: Record,
+    channel: str,
+    payload: bytes,
+    type_name: str,
+    raw_timestamp_ns: int,
+) -> tuple[int, str]:
+    if flat_messages.is_flat_pointcloud_type(type_name):
+        ts_ns, fid = flat_messages.pointcloud_flat_metadata(payload, raw_timestamp_ns)
+        return ts_ns, resolve_topic_frame_id(channel, fid)
+    try:
+        ts_ns, fid = pointcloud_protobuf_metadata(payload, raw_timestamp_ns)
+        return ts_ns, resolve_topic_frame_id(channel, fid)
+    except (UnicodeDecodeError, ValueError, struct.error):
+        msg = record.decode_message(channel, payload, type_name)
+        header = getattr(msg, "header", None)
+        fid = resolve_topic_frame_id(channel, getattr(header, "frame_id", ""))
+        ts_ns = message_timestamp_ns(channel, msg, raw_timestamp_ns)
+        return int(ts_ns), fid
+
+
 def get_topic_frame_ids(
     record_files: Iterable[str], topics: Iterable[str]
 ) -> dict[str, str]:
@@ -307,13 +400,13 @@ def get_topic_frame_ids(
         if not pending:
             break
         with Record(record_file) as record:
-            for channel, msg, _ in record.read_messages(topics=tuple(pending)):
-                header = getattr(msg, "header", None)
-                frame_id = resolve_topic_frame_id(
-                    channel,
-                    getattr(header, "frame_id", ""),
-                )
+            for channel, payload, type_name, timestamp_ns in record.read_raw_messages(
+                topics=tuple(pending)
+            ):
                 if channel not in frame_ids:
+                    _, frame_id = _raw_pointcloud_meta(
+                        record, channel, payload, type_name, int(timestamp_ns)
+                    )
                     frame_ids[channel] = frame_id
                     pending.discard(channel)
                 if not pending:
@@ -333,14 +426,11 @@ def collect_pointcloud_metadata(
 
     for record_file in record_files:
         with Record(record_file) as record:
-            for channel, msg, timestamp_ns in record.read_messages(topics=topic_set):
-                header = getattr(msg, "header", None)
-                frame_id = resolve_topic_frame_id(
-                    channel,
-                    getattr(header, "frame_id", ""),
-                )
-                canonical_timestamp_ns = message_timestamp_ns(
-                    channel, msg, int(timestamp_ns)
+            for channel, payload, type_name, timestamp_ns in record.read_raw_messages(
+                topics=topic_set
+            ):
+                canonical_timestamp_ns, frame_id = _raw_pointcloud_meta(
+                    record, channel, payload, type_name, int(timestamp_ns)
                 )
                 metadata[channel].append(
                     PointCloudMeta(
@@ -362,15 +452,17 @@ def collect_pointcloud_metadata(
 def prefetch_pointcloud_cache(
     metas: Iterable[PointCloudMeta],
 ) -> dict[tuple[str, int], o3d.geometry.PointCloud]:
-    """Load required point clouds with one pass per (record_path, topic).
+    """Load required point clouds with one pass per record file.
 
     This avoids repeatedly reopening and rescanning long record files for each
-    point cloud query.
+    point cloud query or topic.
     """
     _require_open3d()
     ensure_record_available()
     cache: dict[tuple[str, int], o3d.geometry.PointCloud] = {}
-    pending_by_record_topic: dict[tuple[str, str], set[int]] = defaultdict(set)
+    pending_by_record: dict[str, dict[str, set[int]]] = defaultdict(
+        lambda: defaultdict(set)
+    )
 
     for meta in metas:
         cache_key = (str(meta.topic), int(meta.timestamp_ns))
@@ -386,12 +478,13 @@ def prefetch_pointcloud_cache(
                     )
                 cache[cache_key] = cloud
                 continue
-        pending_by_record_topic[(str(meta.record_path), str(meta.topic))].add(
+        pending_by_record[str(meta.record_path)][str(meta.topic)].add(
             int(meta.timestamp_ns)
         )
 
-    for (record_path, topic), pending_timestamps in pending_by_record_topic.items():
-        if not pending_timestamps:
+    for record_path, topic_pending in pending_by_record.items():
+        remaining_count = sum(len(ts) for ts in topic_pending.values())
+        if remaining_count == 0:
             continue
         with Record(record_path) as record:
             for (
@@ -399,41 +492,45 @@ def prefetch_pointcloud_cache(
                 payload,
                 type_name,
                 timestamp_ns,
-            ) in record.read_raw_messages(topics=[topic]):
-                if channel != topic:
+            ) in record.read_raw_messages(topics=tuple(topic_pending)):
+                pending_timestamps = topic_pending.get(channel)
+                if not pending_timestamps:
                     continue
                 raw_timestamp_ns = int(timestamp_ns)
-                try:
-                    canonical_timestamp_ns, _ = pointcloud_protobuf_metadata(
-                        payload, raw_timestamp_ns
-                    )
-                except (UnicodeDecodeError, ValueError, struct.error):
-                    msg = record.decode_message(channel, payload, type_name)
-                    canonical_timestamp_ns = message_timestamp_ns(
-                        channel, msg, raw_timestamp_ns
-                    )
+                canonical_timestamp_ns, _ = _raw_pointcloud_meta(
+                    record, channel, payload, type_name, raw_timestamp_ns
+                )
                 if (
                     canonical_timestamp_ns not in pending_timestamps
                     and raw_timestamp_ns not in pending_timestamps
                 ):
                     continue
 
-                try:
-                    points = pointcloud_protobuf_xyz_array(payload)
+                if flat_messages.is_flat_pointcloud_type(type_name):
+                    points = flat_messages.pointcloud_flat_xyz_array(payload)
                     cloud = o3d.geometry.PointCloud()
                     cloud.points = o3d.utility.Vector3dVector(
                         points[np.isfinite(points).all(axis=1)]
                     )
-                except (ValueError, struct.error):
-                    msg = record.decode_message(channel, payload, type_name)
-                    cloud = pointcloud_message_to_open3d(msg)
+                else:
+                    try:
+                        points = pointcloud_protobuf_xyz_array(payload)
+                        cloud = o3d.geometry.PointCloud()
+                        cloud.points = o3d.utility.Vector3dVector(
+                            points[np.isfinite(points).all(axis=1)]
+                        )
+                    except (ValueError, struct.error):
+                        msg = record.decode_message(channel, payload, type_name)
+                        cloud = pointcloud_message_to_open3d(msg)
                 if canonical_timestamp_ns in pending_timestamps:
-                    cache[(str(topic), int(canonical_timestamp_ns))] = cloud
+                    cache[(str(channel), int(canonical_timestamp_ns))] = cloud
                     pending_timestamps.discard(canonical_timestamp_ns)
+                    remaining_count -= 1
                 if raw_timestamp_ns in pending_timestamps:
-                    cache[(str(topic), int(raw_timestamp_ns))] = cloud
+                    cache[(str(channel), int(raw_timestamp_ns))] = cloud
                     pending_timestamps.discard(raw_timestamp_ns)
-                if not pending_timestamps:
+                    remaining_count -= 1
+                if remaining_count <= 0:
                     break
 
     return cache
@@ -564,6 +661,15 @@ def extract_tf_edges(record_files: Iterable[str]) -> list[TransformEdge]:
 
     for record_file in record_files:
         with Record(record_file) as record:
+            py_reader = getattr(getattr(record, "_impl", None), "_py_reader", None)
+            channels = getattr(py_reader, "channels", None)
+            if isinstance(channels, dict) and channels:
+                has_tf = any(
+                    int(getattr(channels.get(t), "message_number", 0)) > 0
+                    for t in ("/tf_static", "/tf")
+                )
+                if not has_tf:
+                    continue
             for topic, msg, timestamp_ns in record.read_messages(
                 topics=("/tf_static", "/tf")
             ):
@@ -819,6 +925,160 @@ def voxel_overlap_ratio(
     return len(source_set & target_set) / min(len(source_set), len(target_set))
 
 
+def distance_overlap_ratio(
+    source_cloud: o3d.geometry.PointCloud,
+    target_cloud: o3d.geometry.PointCloud,
+    source_to_target: np.ndarray,
+    distance_threshold_m: float,
+    voxel_size: float = 0.25,
+) -> float:
+    """Compute distance-based overlap fraction free of voxel boundary quantization."""
+    _require_open3d()
+    if len(source_cloud.points) == 0 or len(target_cloud.points) == 0:
+        return 0.0
+    from scipy.spatial import cKDTree
+
+    source_down = source_cloud.voxel_down_sample(voxel_size)
+    target_down = target_cloud.voxel_down_sample(voxel_size)
+    src_pts = np.asarray(source_down.points, dtype=np.float64)
+    tgt_pts = np.asarray(target_down.points, dtype=np.float64)
+    if len(src_pts) == 0 or len(tgt_pts) == 0:
+        return 0.0
+    src_in_tgt = src_pts @ source_to_target[:3, :3].T + source_to_target[:3, 3]
+    d_st, _ = cKDTree(tgt_pts).query(src_in_tgt, k=1)
+    d_ts, _ = cKDTree(src_in_tgt).query(tgt_pts, k=1)
+    fit_st = float(np.mean(d_st <= distance_threshold_m))
+    fit_ts = float(np.mean(d_ts <= distance_threshold_m))
+    return float(max(fit_st, fit_ts))
+
+
+def select_se3_medoid_index(transforms: list[np.ndarray]) -> int:
+    """Pick the transform with minimum total SE(3) distance to all others."""
+    if len(transforms) <= 1:
+        return 0
+    count = len(transforms)
+    dists = np.zeros((count, count), dtype=float)
+    for i in range(count):
+        for j in range(i + 1, count):
+            d = transform_delta_metrics(transforms[i], transforms[j])
+            val = d["translation_norm_m"] / 0.1 + d["rotation_deg"] / 1.0
+            dists[i, j] = dists[j, i] = val
+    return int(np.argmin(np.sum(dists, axis=1)))
+
+
+def compute_scene_observability(
+    source_cloud: o3d.geometry.PointCloud,
+    target_cloud: o3d.geometry.PointCloud,
+    transformation: np.ndarray,
+    *,
+    eval_voxel_size: float = 0.15,
+    eval_distance_m: float = 0.35,
+    ground_margin_m: float = 0.22,
+) -> dict:
+    """Compute unified overlap, non-ground support, and XY directional metrics."""
+    _require_open3d()
+    from scipy.spatial import cKDTree
+
+    from lidar2lidar.semantic_registration import _fit_dominant_ground
+
+    src_down = source_cloud.voxel_down_sample(eval_voxel_size)
+    tgt_down = target_cloud.voxel_down_sample(eval_voxel_size)
+    src_pts = np.asarray(src_down.points, dtype=np.float64)
+    tgt_pts = np.asarray(tgt_down.points, dtype=np.float64)
+    if len(src_pts) == 0 or len(tgt_pts) == 0:
+        return {
+            "eval_fitness": 0.0,
+            "eval_rmse_m": None,
+            "matched_count": 0,
+            "non_ground_matched_count": 0,
+            "non_ground_fitness": 0.0,
+            "non_ground_rmse_m": None,
+            "horizontal_normal_ratio": 0.0,
+            "wall_direction_bins": 0,
+            "feature_status": "insufficient",
+            "recapture_advice": "点云为空，请检查采集数据。",
+        }
+
+    ev = o3d.pipelines.registration.evaluate_registration(
+        src_down, tgt_down, eval_distance_m, transformation
+    )
+    matched_count = int(len(ev.correspondence_set))
+
+    # Separate ground from non-ground structures in target & transformed source
+    src_in_tgt = src_pts @ transformation[:3, :3].T + transformation[:3, 3]
+    g_tgt_mask, n_tgt_gnd = _fit_dominant_ground(tgt_pts, dist_thresh_m=ground_margin_m)
+    if np.any(g_tgt_mask):
+        z_gnd = float(np.median(tgt_pts[g_tgt_mask, 2]))
+        tgt_ng_mask = ~g_tgt_mask & (tgt_pts[:, 2] > z_gnd + 0.12)
+        src_ng_mask = (
+            np.abs((src_in_tgt - tgt_pts[g_tgt_mask].mean(axis=0)) @ n_tgt_gnd)
+            > ground_margin_m
+        )
+        src_ng_mask &= src_in_tgt[:, 2] > z_gnd + 0.12
+    else:
+        tgt_ng_mask = np.ones(len(tgt_pts), dtype=bool)
+        src_ng_mask = np.ones(len(src_in_tgt), dtype=bool)
+
+    tgt_ng = tgt_pts[tgt_ng_mask]
+    src_ng = src_in_tgt[src_ng_mask]
+    ng_matched = 0
+    ng_fitness = 0.0
+    ng_rmse = None
+    horiz_ratio = 0.0
+    wall_bins = 0
+
+    if len(src_ng) >= 5 and len(tgt_ng) >= 5:
+        d_ng, nn_ng = cKDTree(tgt_ng).query(src_ng, k=1)
+        inliers = d_ng <= eval_distance_m
+        ng_matched = int(np.sum(inliers))
+        ng_fitness = float(np.mean(inliers))
+        if ng_matched > 0:
+            ng_rmse = float(np.sqrt(np.mean(d_ng[inliers] ** 2)))
+            tgt_ng_cloud = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(tgt_ng))
+            tgt_ng_cloud.estimate_normals(
+                o3d.geometry.KDTreeSearchParamHybrid(radius=0.6, max_nn=20)
+            )
+            matched_normals = np.asarray(tgt_ng_cloud.normals)[
+                np.unique(nn_ng[inliers])
+            ]
+            vertical_wall = matched_normals[np.abs(matched_normals[:, 2]) < 0.45]
+            if len(vertical_wall) >= 3:
+                nxy = vertical_wall[:, :2]
+                norms = np.linalg.norm(nxy, axis=1, keepdims=True)
+                nxy = nxy[norms[:, 0] > 1e-6] / norms[norms[:, 0] > 1e-6]
+                if len(nxy) >= 3:
+                    scatter = (nxy.T @ nxy) / float(len(nxy))
+                    eigs = np.linalg.eigvalsh(scatter)
+                    horiz_ratio = float(max(eigs[0], 0.0) / max(eigs[-1], 1e-9))
+                    ang = np.degrees(np.arctan2(nxy[:, 1], nxy[:, 0])) % 180.0
+                    wall_bins = int(len(set(np.floor(ang / 15.0).astype(int).tolist())))
+
+    advice = []
+    if ng_matched < 80:
+        advice.append(
+            f"有效非地面重叠结构点偏少({ng_matched}点<80)，"
+            "建议靠近建筑墙角/集装箱/立柱重新采集"
+        )
+    if wall_bins < 2 or horiz_ratio < 0.02:
+        advice.append(
+            f"水平立面法向方向单一(方向bin={wall_bins}, λ_min/λ_max={horiz_ratio:.3f})，"
+            "缺少正交墙面或立柱约束，建议增加转角结构"
+        )
+    status = "healthy" if not advice else "weak_features"
+    return {
+        "eval_fitness": float(ev.fitness),
+        "eval_rmse_m": float(ev.inlier_rmse) if matched_count > 0 else None,
+        "matched_count": matched_count,
+        "non_ground_matched_count": ng_matched,
+        "non_ground_fitness": ng_fitness,
+        "non_ground_rmse_m": ng_rmse,
+        "horizontal_normal_ratio": horiz_ratio,
+        "wall_direction_bins": wall_bins,
+        "feature_status": status,
+        "recapture_advice": "; ".join(advice) if advice else "特征充足",
+    }
+
+
 def rotation_angle_degrees(rotation_matrix: np.ndarray) -> float:
     trace = np.clip((np.trace(rotation_matrix) - 1.0) / 2.0, -1.0, 1.0)
     return float(np.degrees(np.arccos(trace)))
@@ -864,3 +1124,45 @@ def compute_information_metrics(
         "condition_number": condition_number,
         "degenerate": degenerate,
     }
+
+
+def compute_anisotropic_information_matrix(
+    source_cloud: o3d.geometry.PointCloud,
+    target_cloud: o3d.geometry.PointCloud,
+    transformation: np.ndarray,
+    *,
+    max_correspondence_distance: float = 0.35,
+    downsample_voxel_size: float = 0.16,
+) -> np.ndarray | None:
+    """Compute point-to-plane 6x6 Fisher info in right-source [rot, trans] tangent."""
+    _require_open3d()
+    from scipy.spatial import cKDTree
+
+    src_down = source_cloud.voxel_down_sample(downsample_voxel_size)
+    tgt_down = target_cloud.voxel_down_sample(downsample_voxel_size)
+    src_pts = np.asarray(src_down.points, dtype=np.float64)
+    tgt_pts = np.asarray(tgt_down.points, dtype=np.float64)
+    if len(src_pts) < 10 or len(tgt_pts) < 10:
+        return None
+    tgt_down.estimate_normals(
+        o3d.geometry.KDTreeSearchParamHybrid(
+            radius=max(downsample_voxel_size * 2.5, 0.5), max_nn=25
+        )
+    )
+    tgt_normals = np.asarray(tgt_down.normals, dtype=np.float64)
+    rot = np.asarray(transformation[:3, :3], dtype=np.float64)
+    trans = np.asarray(transformation[:3, 3], dtype=np.float64)
+    src_in_tgt = src_pts @ rot.T + trans
+    dists, nn_idx = cKDTree(tgt_pts).query(src_in_tgt, k=1)
+    inliers = dists <= max_correspondence_distance
+    if int(np.sum(inliers)) < 12:
+        return None
+    p_sel = src_pts[inliers]
+    n_sel = tgt_normals[nn_idx[inliers]]
+    n_rot = n_sel @ rot
+    j_rot = np.cross(p_sel, n_rot)
+    jac = np.hstack([j_rot, n_rot])
+    H = jac.T @ jac
+    reg_scale = 0.02 * float(len(p_sel))
+    H += reg_scale * np.diag([0.05, 0.05, 0.05, 1.0, 1.0, 1.0])
+    return 0.5 * (H + H.T)

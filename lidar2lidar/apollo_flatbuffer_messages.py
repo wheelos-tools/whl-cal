@@ -23,9 +23,23 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Callable
 
-import flatbuffers.number_types as number_types
 import numpy as np
-from flatbuffers.table import Table
+
+try:
+    import flatbuffers.number_types as number_types
+    from flatbuffers.table import Table
+except ImportError:
+    number_types = None
+    Table = None
+
+
+def _require_flatbuffers() -> None:
+    if Table is None or number_types is None:
+        raise RuntimeError(
+            "flatbuffers is required to decode FlatBuffer PointCloud2 messages. "
+            'Install with `pip install -e ".[lidar2lidar]"`.'
+        )
+
 
 _POINTXYZIT_DTYPE = np.dtype(
     {
@@ -52,6 +66,7 @@ class _FlatHeaderTable:
     __slots__ = ("_tab",)
 
     def Init(self, buf: bytes, pos: int) -> None:
+        _require_flatbuffers()
         self._tab = Table(buf, pos)
 
     def TimestampSec(self) -> float:
@@ -92,6 +107,7 @@ class _FlatPointCloudTable:
 
     @classmethod
     def GetRootAs(cls, buf: bytes, offset: int = 0) -> "_FlatPointCloudTable":
+        _require_flatbuffers()
         root_offset = struct.unpack_from("<I", buf, offset)[0]
         message = cls()
         message.Init(buf, root_offset + offset)
@@ -240,6 +256,44 @@ class FlatPointCloudMessage:
 
     def point_records_array(self) -> np.ndarray:
         return self._point_records
+
+
+def is_flat_pointcloud_type(type_name: str | None) -> bool:
+    return bool(type_name and type_name in _POINTCLOUD_TYPE_NAMES)
+
+
+def pointcloud_flat_metadata(
+    payload: bytes, fallback_timestamp_ns: int
+) -> tuple[int, str]:
+    """Read flatbuffer PointCloud timing/frame metadata without decoding points."""
+    message = _FlatPointCloudTable.GetRootAs(payload)
+    header_table = message.Header()
+    measurement_time = float(message.MeasurementTime())
+    header_timestamp = (
+        float(header_table.TimestampSec()) if header_table is not None else 0.0
+    )
+    frame_id = message.FrameId() or (
+        header_table.FrameId() if header_table is not None else ""
+    )
+    timestamp_sec = measurement_time if measurement_time > 0.0 else header_timestamp
+    timestamp_ns = (
+        int(round(timestamp_sec * 1e9))
+        if timestamp_sec > 0.0 and np.isfinite(timestamp_sec)
+        else int(fallback_timestamp_ns)
+    )
+    return timestamp_ns, frame_id
+
+
+def pointcloud_flat_xyz_array(payload: bytes) -> np.ndarray:
+    """Decode only XYZ coordinates from a flatbuffer PointCloud payload."""
+    records = _FlatPointCloudTable.GetRootAs(payload).PointRecords()
+    if records.size == 0:
+        return np.empty((0, 3), dtype=np.float64)
+    xyz = np.empty((records.shape[0], 3), dtype=np.float64)
+    xyz[:, 0] = records["x"]
+    xyz[:, 1] = records["y"]
+    xyz[:, 2] = records["z"]
+    return xyz
 
 
 def decode_flat_pointcloud(payload: bytes) -> FlatPointCloudMessage:

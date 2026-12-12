@@ -4,137 +4,152 @@ stability: stable
 P26-06-16
 ---
 
-# LiDAR-to-LiDAR quick start
+# LiDAR-to-LiDAR 快速开始
 
-## Install
+## 1. 安装与环境验证
+
+在仓库根目录创建隔离环境；以下命令均从仓库根目录运行：
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[lidar2lidar]"
+lidar2lidar-auto --help
 ```
 
-## 1. 采集
+> 若系统已安装 `pycyber` 而非 `cyber_record`，可设置 `WHL_CAL_RECORD_BACKEND=pycyber`。
+> 若使用虚拟环境外单独安装的 `cyber_record`/`flatbuffers`，请保证其位于 `PYTHONPATH` 中。
+> 采集前可用 `lidar2lidar-topics /path/to/single_record` 查看包内 PointCloud2 话题；
+> 推荐采集 **4–6 个不同朝向的静止场景**（每段 5–15 s），周围包含正交墙角、集装箱或立柱，
+> 让各侧向共视边均能观测到非平行竖直结构，避免全空旷单侧场景和运动车辆干扰。
 
-Recommended bag contents:
-
-- all LiDAR raw `PointCloud2` topics to be calibrated. For raw4 rigs:
-  - `/apollo/sensor/vanjeelidar/left_back/PointCloud2`
-  - `/apollo/sensor/vanjeelidar/left_front/PointCloud2`
-  - `/apollo/sensor/vanjeelidar/right_front/PointCloud2`
-  - `/apollo/sensor/vanjeelidar/right_back/PointCloud2`
-- `/tf_static`
-- optional `/tf`
-
-Scene guidance:
-
-- prefer walls, corners, poles, facades, and curb geometry
-- avoid long feature-poor segments
-- avoid bags dominated by moving traffic
-
-Before calibration, inspect available topics:
-
-```bash
-lidar2lidar-topics /path/to/record_or_record_dir
-```
-
-## 2. 运行
-
-### 当前算法与入口
-
-| 类别 | 当前实现 | 入口与边界 |
-| --- | --- | --- |
-| 点到面 ICP | `method=1`，多尺度局部配准 | `lidar2lidar-calibrate --method 1` / `lidar2lidar-auto --methods 1` |
-| GICP | `method=2`，局部协方差配准；当前几何基线 | 同上，选 `2` |
-| 点到点 ICP | `method=3`，欧氏距离局部配准 | 同上，选 `3` |
-| Semantic L2L | `method=4`，地面/立面点到面、柱棱线点到线 | 同上，选 `4`；旧 PCD/auto 入口只有 XYZ，没有 intensity/ring |
-| 运动手眼标定 | LiDAR 里程计相对运动 `AX=XB`；旋转 SVD、平移最小二乘及非线性精化 | `lidar2lidar-temporal`；需要充分的旋转/平移激励，不是另一种 ICP |
-| 条件性 scan2map | 将上述配准用于局部地图、多窗口共识与 holdout | `lidar2lidar-scan2map`；不是独立配准算法，也不默认替代 scan2scan |
-| Joint v1/v2/v3 | v1: GICP + 双路 L2I 各向异性图；v2: 用 v1 图结果初始化语义边再融合；v3: 追加转弯 IMU 预积分 BA | `lidar2imu calibrate-dual-joint --mode ...` |
-
-FPFH + RANSAC 是未提供初值时的**粗初始化**，语义路径的 BEV FFT 是弱支持时的
-粗初始化回退；loop closure 是多边融合，不应与精配准方法重复计数。
-本仓没有可直接切换的 NDT、TEASER++ 或 MLCC 实现。
-`--methods 4` 的普通 Open3D fitness/对应集是解后的统一几何评估，
-**不是语义求解器的真实匹配**。需要完整四通道及特征调试时使用下述 joint v2 入口；
-反射率通道还取决于输入是否实际提供有效 intensity。
-Joint v1/v2 仅优化两个空间外参（`12` 维），时间偏置沿用已有 L2I；
-不是在 v2 中重新联合估计时延。
-
-For four-LiDAR perimeter-only topology (rectangle 4 edges, no diagonals in
-solution), run with `workflow_raw4_perimeter_loop.yaml`. The initial
-transforms are taken from `tf_static` (and fallback TF graph), and loop-closure
-stage is enabled by `--loop-closure`.
+## 2. 一键生产标定：GICP（含多场景共识与诊断 BEV）
 
 ```bash
 lidar2lidar-auto \
-  --record-path /path/to/record_or_record_dir \
-  --workflow-yaml lidar2lidar/conf/workflow_raw4_perimeter_loop.yaml \
-  --conf-dir lidar2lidar/conf \
-  --output-dir outputs/lidar2lidar/raw4_loop_run \
-  --sync-threshold-ms 40 \
-  --min-overlap 0.15 \
-  --methods 2 \
-  --loop-closure \
-  --save-merged-pcd
+  --record-path /path/to/static_scenes_dir \
+  --output-dir outputs/lidar2lidar/run1
 ```
 
-Reference run on this repository data:
+默认只运行调优后的鲁棒 **GICP**（`voxel_size=0.16 m`、三级金字塔 `[0.16, 0.08, 0.04]` m、
+保留地面、`--min-overlap 0.10`）：
+- **多场景自动分组**：目录内多个 `.record` 自动按场景拆分并逐场景抽样，利用健康场景的
+  SE(3) medoid 作为共识外参。
+- **拓扑与闭环**：检测到四角雷达（`left_front/right_front/left_back/right_back`）时，
+  默认自动规划四边周长闭环与对角检查，并用各向异性 6×6 Fisher 信息完成闭环图优化。
+- **初值来源**：优先读取包内 `/tf_static`；若缺失则读取 `--conf-dir` 中的 `*_extrinsics.yaml`；
+  若包内与配置均无可用 TF（或显式启用 `--auto-init`），自动使用多场景 4-DoF 朝向 BEV FFT
+  完成粗配准恢复。
+
+### 核心常用参数（完整列表见 `lidar2lidar-auto --help`）
+
+| 参数 | 默认值 | 说明 |
+|---|---:|---|
+| `--record-path` | 必填 | 单个 `.record` 文件或包含多个静止场景 `.record` 的目录 |
+| `--output-dir` | `outputs/lidar2lidar/auto_calib` | 结果输出目录 |
+| `--conf-dir` | `lidar2lidar/conf` | 可选先验外参目录（`*_extrinsics.yaml`） |
+| `--voxel-size` | `0.16` | 基础体素（室外 16/32 线稀疏推荐 `0.12–0.20` m） |
+| `--compare-methods` | 关闭 | 同输入/初值下同时跑四方法对比（主输出仍为 GICP） |
+| `--auto-init` | 关闭 | 当先验轴距/朝向偏差较大时启用有界 BEV 粗配准恢复 |
+| `--save-debug` | 关闭 | 额外导出每窗口 `pair_reviews/`（PLY/NPZ）及融合点云 |
+
+进阶流程参数（如 `--workflow-yaml`、`--prefer-conf-tf`、`--rig-topology`、
+`--sync-threshold-ms`、`--min-overlap`、`--samples-per-scene`）归入 `--help`
+末尾高级分组，常规使用无需修改。
+
+### 初值：TF 或手工指定
+
+`auto` 从 record 的 TF 图求 source 到 target 的路径；默认 record 同向边优先，
+`--conf-dir`（默认 `lidar2lidar/conf`）中的 `*_extrinsics.yaml` 补充缺失边。
+要优先使用配置中的同向边，指定 `--conf-dir /path/to/initial_tf --prefer-conf-tf`。
+例如 `/path/to/initial_tf/source_extrinsics.yaml`：
+
+```yaml
+header:
+  frame_id: target_frame
+child_frame_id: source_frame
+transform:
+  translation: {x: 0.0, y: 0.0, z: 0.0}
+  rotation: {x: 0.0, y: 0.0, z: 0.0, w: 1.0}
+```
+
+改为真实初值：`p_target = T_target_source @ p_source`，旋转是单位四元数 xyzw。
+文件名须以 `_extrinsics.yaml` 结尾，frame 必须匹配 record。此优先级只覆盖相同
+**有向边**；存在反向边或其他路径时，图搜索仍可能选择其他路径。检查 TF 树和
+提取报告；没有可用路径的边会跳过。配置外参只是初值，不是真值。
+
+单对已同步、静止的 PCD 可直接传初值（JSON `extrinsic_matrix` 或标准 YAML）：
 
 ```bash
-lidar2lidar-auto \
-  --record-path /mnt/synology/中集/2026-06-16 \
-  --workflow-yaml lidar2lidar/conf/workflow_raw4_perimeter_loop.yaml \
-  --conf-dir lidar2lidar/conf \
-  --output-dir outputs/lidar2lidar/2026-06-16_raw4_perimeter_loop_sync40 \
-  --sync-threshold-ms 40 \
-  --min-overlap 0.15 \
-  --methods 2 \
-  --loop-closure \
-  --save-merged-pcd
+lidar2lidar-calibrate --source-pcd /path/to/source.pcd \
+  --target-pcd /path/to/target.pcd --initial-transform /path/to/source_to_target.yaml \
+  --output-dir outputs/lidar2lidar/pair1
 ```
 
-## 3. 评价
+PCD 不提供初值时默认运行 4-DoF 朝向 BEV FFT 粗配准（可用 `--coarse-mode fpfh`
+切回 FPFH + RANSAC）；若已知初值误差较大，可加 `--auto-coarse-fallback`。
+`auto` 优先读取 TF，无 TF 时可通过 `--auto-init`（或全无 TF 时自动触发）完成粗配准。
 
-Start from the conclusion layer:
+### 四方法对照（按需，不是自动选赢家）
+
+以上任一标定命令追加 `--compare-methods`：同一对点云、初值和预处理上运行
+GICP、点到点、点到面和 Semantic XYZ；输出主结果仍为 GICP，GICP 失败时不以
+其他方法替代。Semantic XYZ 入口只有 XYZ，无 intensity/ring；其几何 fitness
+不是语义匹配。点到面使用至少 0.5 m 法向邻域，可能跨越物体边缘。可用
+`--method 3`（PCD）或 `--methods 3`（auto）单独测试点到点；多方法运行时若包含
+GICP（`method=2`），主输出固定为 GICP，同时输出统一尺度下的对比结果。
+
+`scan2map` 是依赖局部地图、运动和同步假设的高级实验，不是第五种 ICP，
+不作为默认或未经验证删除；`lidar2lidar-scan2map --help` 查看入口。时序和
+joint 为不同问题，见相应文档。默认不去地面：先比较保留地面的结果，只有
+同输入、同初值的消融和独立验证支持时才使用 `--remove-ground`。
+
+## 3. 查看标定结果、建议与 BEV 可视化
+
+每次运行会在 `<output-dir>/` 生成极简客户交付层（开发者详细中间文件隔离在 `diagnostics/`）：
+
+1. **`customer_summary.yaml` / `summary.md`（首看）**：
+   给出总体结论（`accepted` / `review_required` / `recollect_recommended`）、最终外参表、
+   多场景重复性与闭环残差、逐场景特征检查及**明确补采建议**。
+2. **`calibrated_tf.yaml` 与 `calibrated/*.yaml`（部署）**：
+   最终推荐部署外参（四边闭环成功时即为闭环优化后外参；无闭环时为多场景共识外参）。
+3. **`visuals/`（直观 BEV 复核）**：
+   - `final_calibrated_rig_bev.png`：最终外参在健康场景的多雷达融合 BEV + 3 处 `9 m × 9 m` 局部放大 ROI（淡化地面、突出墙角/立柱重合度与误差 p50/p95）。
+   - `scenes_comparison_bev.png`：全部静止场景并排 BEV + 最优放大 ROI 对比，方便一眼定位特征不足场景。
+   - `scene_<id>_rig_bev.png`：逐场景多雷达融合 BEV 与放大 ROI。
+   - `methods_comparison.png`（仅 `--compare-methods` 时生成）：四方法局部墙角放大细节 + 重复性与闭环柱状图对比。
+4. **`diagnostics/`（开发排障）**：
+   存放 `metrics.yaml`、`acceptance_report.yaml`、`scene_comparison.yaml/.csv`、
+   `method_comparison.yaml/.csv`、`loop_closure.yaml` 等详细指标；
+   仅在追加 `--save-debug` 或 `--compare-methods` 时额外生成 `pair_reviews/`（`pair.npz`、`comparison.json`、`comparison.png`、`*.ply`）和融合点云。
+
+对于通过 `lidar2lidar-calibrate` 或 `--save-debug` 保存的 `comparison.json`，
+可跨运行汇总并在同一对点云上离线复绘，无需重跑标定：
 
 ```bash
-python - <<'PY'
-import yaml
-d = yaml.safe_load(open("outputs/lidar2lidar/raw4_loop_run/metrics.yaml"))
-print(d["summary"]["final_acceptance_status"])
-print(d["summary"]["release_ready"])
-print(d["final_acceptance"]["recommendation"])
-PY
+python -m tools.lidar2lidar.summarize_registration \
+  --comparisons /path/to/run1/comparison.json /path/to/run2/comparison.json \
+  --output outputs/lidar2lidar/summary.json \
+  --render-dir outputs/lidar2lidar/summary_images
 ```
 
-Then inspect the data-quality layer:
+可加 `--method point_to_point` 等选择所绘方法；`--plot-xy-limit 30` 限制绘图
+范围。加 `--holdout-pair-npz /path/to/independent_pair.npz` 时，以该对点云
+评价并绘制所有冻结解；holdout 应提前选取且与求解数据不同，程序会警告
+明显重用。已知 frame 不一致会拒绝对比；PCD 输入无 frame 元信息时由用户
+确认方向。离线对同一 `pair.npz` 重新求解四方法时可用：
 
 ```bash
-cat outputs/lidar2lidar/raw4_loop_run/diagnostics/data_quality.yaml
-cat outputs/lidar2lidar/raw4_loop_run/diagnostics/status_summary.csv
+python -m tools.lidar2lidar.compare_registration \
+  --pair-npz /path/to/pair.npz --initial-transform /path/to/source_to_target.yaml \
+  --output-dir outputs/lidar2lidar/comparison
 ```
 
-Finally inspect visual evidence:
-
-```bash
-cat outputs/lidar2lidar/raw4_loop_run/diagnostics/visualization_index.yaml
-```
-
-Key output files:
-
-- `calibrated_tf.yaml`
-- `metrics.yaml`
-- `diagnostics/acceptance_report.yaml`
-- `diagnostics/status_summary.csv`
-- `diagnostics/edge_metrics.csv`
-- `diagnostics/skipped_edges.csv`
-- `diagnostics/loop_closure.yaml`
-- `diagnostics/merged_cloud_solution_colored.ply`
-- `diagnostics/visualization_index.yaml`
-
-If visual geometry is missing or `warning`, keep the run review-only even if the
-optimizer converged.
+此离线工具默认体素 0.12 m（与常规入口 0.16 m 不同），比较时须显式统一参数。
+`success`、fitness、初值差异及漂亮叠图都不代表绝对精度。应联合检查同步、
+重叠、多个窗口的外参差、初值扰动、可观测性、失败图和 holdout，并用独立
+测量或共同地标验证。中策单包修复 GICP 的六窗口最大差 5.84 cm / 0.386°，
+点到点为 8.19 cm / 0.664°：这是重复性而非真实误差；仍属待复核，不是发布认证。
 
 ## 4. 面元、柱/棱线与实际匹配调试
 

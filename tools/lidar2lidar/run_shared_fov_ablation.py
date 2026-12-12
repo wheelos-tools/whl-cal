@@ -389,6 +389,7 @@ def run_ablation(args: argparse.Namespace) -> dict:
                     method=args.method,
                     initial_transform=initial_transform,
                     preprocessing_cache=preprocessing_cache,
+                    normal_mode="legacy",
                 )
                 variant_result.update(_registration_metrics(registration_result))
                 if (

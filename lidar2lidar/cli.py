@@ -24,7 +24,9 @@ import copy
 import json
 import logging
 import sys
+from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import open3d as o3d
@@ -33,8 +35,15 @@ import yaml
 try:
     from lidar2lidar import lidar2lidar as lc
     from lidar2lidar.extrinsic_io import build_extrinsics_payload, load_extrinsics_file
+    from lidar2lidar.review import (
+        method_name,
+        result_record,
+        stage_collector,
+        write_pair_review,
+    )
 except ImportError:
     from extrinsic_io import build_extrinsics_payload, load_extrinsics_file
+    from review import method_name, result_record, stage_collector, write_pair_review
 
     import lidar2lidar as lc
 
@@ -204,110 +213,119 @@ def main() -> None:
     )
     output_group = parser.add_mutually_exclusive_group()
     output_group.add_argument(
+        "--output-transform",
+        dest="output_transform",
+        type=str,
+        default=None,
+        help="Path to save the final extrinsic result (.json or .yaml).",
+    )
+    output_group.add_argument(
         "--output-json",
         dest="output_transform",
         type=str,
         default=None,
-        help=(
-            "Path to save the final extrinsic result. Supports .json, .yaml, "
-            "and .yml."
-        ),
+        help=argparse.SUPPRESS,
     )
     output_group.add_argument(
         "--output-yaml",
         dest="output_transform",
         type=str,
         default=None,
-        help="Path to save the final extrinsic result as YAML.",
-    )
-    output_group.add_argument(
-        "--output-transform",
-        dest="output_transform",
-        type=str,
-        default=None,
-        help="Path to save the final extrinsic result as JSON or YAML.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--output-pcd",
         type=str,
-        default="registered_merged.pcd",
-        help=(
-            "Path to save the merged registered point cloud when visualization "
-            "is disabled."
-        ),
+        default=None,
+        help="Optional path to save merged point cloud.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Directory for result and BEV review outputs.",
     )
     parser.add_argument(
         "--visualize",
         action="store_true",
-        help="Visualize the registration results.",
+        help="Open interactive Open3D window after registration.",
     )
     parser.add_argument(
         "--voxel-size",
         type=float,
-        default=0.04,
-        help="Voxel size for point cloud downsampling.",
+        default=0.16,
+        help="Base voxel size in meters (default: 0.16).",
+    )
+    parser.add_argument(
+        "--coarse-mode",
+        choices=["auto", "bev", "fpfh"],
+        default="auto",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--auto-coarse-fallback",
+        action="store_true",
+        help="Recover from weak initial transform using bounded 4-DoF BEV alignment.",
     )
     parser.add_argument(
         "--max-height",
         type=float,
         default=None,
-        help="Maximum height to keep points (height_range in preprocessing).",
+        help=argparse.SUPPRESS,
     )
-    parser.add_argument(
+    method_group = parser.add_mutually_exclusive_group()
+    method_group.add_argument(
+        "--compare-methods",
+        action="store_true",
+        help="Compare GICP, P2P, point-to-plane and semantic L2L; output GICP.",
+    )
+    method_group.add_argument(
         "--method",
         type=int,
         choices=[1, 2, 3, 4],
-        default=1,
-        help=(
-            "Method for registration (1: point_to_plane, 2: GICP, "
-            "3: point_to_point, 4: semantic geometry; no intensity/ring)."
-        ),
+        default=2,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--remove-ground",
-        action="store_true",
-        help="Remove the detected ground plane during preprocessing.",
+        "--normal-mode",
+        choices=["legacy", "robust"],
+        default="robust",
+        help=argparse.SUPPRESS,
     )
-    parser.add_argument(
-        "--remove-walls",
-        action="store_true",
-        help="Remove dominant vertical planes during preprocessing.",
-    )
+    parser.add_argument("--remove-ground", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--remove-walls", action="store_true", help=argparse.SUPPRESS)
     initial_group = parser.add_mutually_exclusive_group()
+    initial_group.add_argument(
+        "--initial-transform",
+        dest="initial_transform_path",
+        type=str,
+        default=None,
+        help="Initial source-to-target transform (.yaml/.json); auto BEV if omitted.",
+    )
     initial_group.add_argument(
         "--initial-transform-json",
         dest="initial_transform_path",
         type=str,
         default=None,
-        help=(
-            "Path to an initial transform file. Supports JSON matrices and "
-            "standardized YAML extrinsics files."
-        ),
+        help=argparse.SUPPRESS,
     )
     initial_group.add_argument(
         "--initial-transform-yaml",
         dest="initial_transform_path",
         type=str,
         default=None,
-        help=(
-            "Path to an initial transform YAML file, preferably from "
-            "lidar2lidar/conf/*.yaml."
-        ),
-    )
-    initial_group.add_argument(
-        "--initial-transform",
-        dest="initial_transform_path",
-        type=str,
-        default=None,
-        help=(
-            "Path to an initial transform file. Prefer standardized YAML "
-            "extrinsics files under lidar2lidar/conf/."
-        ),
+        help=argparse.SUPPRESS,
     )
     args = parser.parse_args()
 
+    output_dir = Path(args.output_dir) if args.output_dir else None
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     if args.output_transform is None:
-        args.output_transform = "calibration_result.json"
+        args.output_transform = str(
+            (output_dir or Path(".")) / "calibration_result.json"
+        )
+    if args.output_pcd is None:
+        args.output_pcd = str((output_dir or Path(".")) / "registered_merged.pcd")
 
     # Load point clouds
     source_cloud, target_cloud = load_point_clouds(args.source_pcd, args.target_pcd)
@@ -333,20 +351,94 @@ def main() -> None:
 
     # Perform calibration
     logging.info("--- Starting LiDAR extrinsic calibration ---")
-    final_extrinsic_transform, coarse_transform, reg_result = (
-        lc.calibrate_lidar_extrinsic(
+    stages = []
+    primary_error = None
+    try:
+        final_extrinsic_transform, coarse_transform, reg_result = (
+            lc.calibrate_lidar_extrinsic(
+                source_cloud,
+                target_cloud,
+                args.visualize,
+                preprocessing_params,
+                method,
+                initial_transform,
+                normal_mode=args.normal_mode,
+                stage_callback=stage_collector(initial_transform, stages),
+                coarse_mode=args.coarse_mode,
+                auto_coarse_fallback=args.auto_coarse_fallback,
+            )
+        )
+    except Exception as exc:
+        logging.exception("Primary registration failed")
+        primary_error = str(exc)
+        final_extrinsic_transform, coarse_transform, reg_result = (
+            None,
+            initial_transform,
+            None,
+        )
+
+    records = {
+        method_name(method, args.normal_mode): result_record(
+            method,
+            args.normal_mode,
+            final_extrinsic_transform,
+            reg_result,
+            primary_error,
+        )
+    }
+    records[method_name(method, args.normal_mode)]["stages"] = stages
+    if args.compare_methods:
+        if coarse_transform is None:
+            for other in (3, 1, 4):
+                records[method_name(other, args.normal_mode)] = result_record(
+                    other, args.normal_mode, None, None, "no_common_initial_transform"
+                )
+        else:
+            for other in (3, 1, 4):
+                stages = []
+                try:
+                    transform, _, result = lc.calibrate_lidar_extrinsic(
+                        source_cloud,
+                        target_cloud,
+                        False,
+                        preprocessing_params,
+                        other,
+                        coarse_transform,
+                        normal_mode=args.normal_mode,
+                        stage_callback=stage_collector(coarse_transform, stages),
+                    )
+                    records[method_name(other, args.normal_mode)] = result_record(
+                        other, args.normal_mode, transform, result
+                    )
+                except Exception as exc:
+                    logging.exception("Comparison method %d failed", other)
+                    records[method_name(other, args.normal_mode)] = result_record(
+                        other, args.normal_mode, None, None, str(exc)
+                    )
+                records[method_name(other, args.normal_mode)]["stages"] = stages
+    review_root = (output_dir or Path("outputs/lidar2lidar/pair_runs")) / "diagnostics"
+    run_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:8]}"
+    try:
+        review_path = write_pair_review(
+            review_root / run_id,
             source_cloud,
             target_cloud,
-            args.visualize,
+            coarse_transform,
+            records,
             preprocessing_params,
-            method,
-            initial_transform,
+            {
+                "source_pcd": args.source_pcd,
+                "target_pcd": args.target_pcd,
+                "initial_source": args.initial_transform_path or "fpfh_ransac",
+            },
         )
-    )
+        logging.info("Reusable pair review: %s", review_path)
+    except Exception:
+        logging.exception("Could not save reusable pair review")
 
-    if final_extrinsic_transform is None:
+    if records[method_name(method, args.normal_mode)]["status"] != "success":
         logging.error("Calibration failed.")
-        return
+        sys.exit(1)
 
     # Print results
     logging.info("\n--- Final calibration result ---")

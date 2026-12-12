@@ -37,6 +37,7 @@ camera2camera = [
 lidar2lidar = [
   "click",
   "flatbuffers",
+  "matplotlib",
   "open3d",
   "protobuf==3.19.4",
   "cyber_record"

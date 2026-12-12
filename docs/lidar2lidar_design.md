@@ -29,6 +29,42 @@ Treat `lidar2lidar` as three separable layers:
 
 This matches the current preferred calibration pattern in the repo.
 
+### Scan-to-scan defaults and reusable reviews
+
+The ordinary PCD and record workflows default to robust GICP (`method=2`,
+`normal_mode=robust`, base `voxel_size=0.16` producing `[0.16, 0.08, 0.04]` m
+stages, and distance-based pre-check `--min-overlap 0.10`). Point-to-point,
+robust point-to-plane and Semantic XYZ remain explicit comparison baselines;
+`--compare-methods` runs all four on the same pair and seed but publishes
+only GICP, never a higher-fitness substitute. Failure and zero correspondences
+remain visible. Legacy normals and scan2map remain opt-in historical or
+experimental paths, not default production alternatives.
+
+When multiple static-scene recordings exist in `--record-path`,
+`group_record_scenes` groups split `.record.*` shards by recording family,
+samples synchronized pairs across every scene, scores per-scene non-ground
+structural observability (`diagnostics/scene_comparison.*`), selects the
+cross-scene SE(3) medoid over healthy scenes, applies anisotropic 6×6
+point-to-plane Fisher weighting in `optimize_loop_closure` (in right-source
+`se3_log6` tangent), writes customer deliverables (`customer_summary.yaml`,
+`summary.md`, final `calibrated_tf.yaml`, `calibrated/*.yaml`), and renders
+high-detail BEV overviews with zoomed ~9 m overlap ROIs under `visuals/`.
+For 4-corner Vanjee rigs without `--workflow-yaml`, `--rig-topology auto`
+plans the perimeter loop and optional multi-scene 4-DoF BEV coarse
+initialization (`--auto-init` or automatic when no TF exists). Heavy per-pair
+`pair_reviews/` bundles (`pair.npz`, `*.ply`) and merged PCD/PLY dumps are
+gated behind `--save-debug` (or `--compare-methods`) to keep default runs fast
+and clean.
+
+Each solved pair records the actual cloud, seed, solver transforms, unified
+geometric metrics, stage diagnostics, overlays and colored PLYs under a
+unique diagnostics directory. The auto run index lists bundles and export
+errors. `summarize_registration` compares saved transforms and renders them
+on one saved or specified holdout pair without rerunning the solver. Known
+frame mismatches are rejected. Missing frame metadata, weak geometry and
+same-bag holdout limit interpretation; the artifacts do not establish true
+accuracy or override acceptance gates.
+
 ### Semantic and joint numerical contract
 
 - Semantic refinement uses the right retraction
@@ -382,6 +418,11 @@ Every completed run should expose:
 - `diagnostics/visualization_index.yaml`
 - `diagnostics/edge_metrics.csv`
 - `diagnostics/skipped_edges.csv`
+- `diagnostics/scene_comparison.yaml` and `diagnostics/scene_comparison.csv`
+- `diagnostics/method_comparison.yaml` and `diagnostics/method_comparison.csv`
+- `customer_summary.yaml` and `summary.md` (customer layer at output root)
+- `visuals/` (final rig BEV, per-scene rig BEVs with zoomed ROIs, multi-scene grid,
+  and multi-method comparison plot)
 
 The final acceptance decision combines coverage, overlap, registration fitness,
 conditioning, degeneracy, scene sufficiency, relation connectivity,

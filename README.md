@@ -14,6 +14,9 @@ python -m pip install -e ".[all]"
 
 For a smaller environment, install only the workflow extra you need:
 `camera`, `camera2camera`, `lidar2camera`, `lidar2lidar`, or `lidar2imu`.
+For `lidar2lidar`, `pip install -e ".[lidar2lidar]"` installs Open3D,
+`cyber_record`, and `flatbuffers` (if using an external `pycyber` runtime,
+set `WHL_CAL_RECORD_BACKEND=pycyber`).
 
 LiDAR-to-IMU requires separate native GRIL and Apollo record-ingress builds.
 The `lidar2imu` extra installs Python dependencies only; see the

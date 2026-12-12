@@ -440,7 +440,52 @@ comparison), anomaly-aware segmentation, and `common/evaluation.py` review layou
 `diagnostics/acceptance_report.yaml`, `diagnostics/segment_ledger.csv`,
 `diagnostics/analysis_details.yaml`, `diagnostics/fig1..fig3.png`, and
 `diagnostics/pointclouds/*.pcd`).
+### Multi-segment screening and segmented calibration (`screen-segments`, `calibrate-segments`)
 
+When a capture cannot be recorded as one continuous figure-8 (for example,
+separate turning, straight acceleration/braking, and `3–5 s` static segments
+with inter-segment gaps), screen segments first before invoking a solver:
+
+```bash
+python3 -m lidar2imu.cli screen-segments \
+  --input /path/to/segmented_bags_or_zip \
+  --output-dir outputs/gril/segmented_screening
+```
+
+This classifies each segment (`STATIC_ANCHOR`, `TURN_BIDIR`, `TURN_ASYM`,
+`STRAIGHT_ACCEL`, `STATIC_SHORT`, `REJECT_GAP`), accumulates Fisher information
+matrices across valid segments at a common linearization point (never adding
+progress percentages), separates `H_omega` from `H_rot` and planar `2x2`
+lever-arm observability from `t_z` (`PRIOR_DOMINATED`), generates
+`diagnostics/segment_review.html`, and outputs `recommendations.yaml` with
+actionable recapture maneuvers (slalom, brake-into-turn/accel-out, static
+anchors) and lateral-acceleration safety envelopes.
+
+To run segmented kinematic + static-anchor calibration with independent
+validation (holdout velocity preintegration & pure-IMU deskew wall thickness,
+leave-one-segment-out, seed repeatability, tau/lambda sensitivity, and optional
+external reference comparison):
+
+```bash
+python3 -m lidar2imu.cli calibrate-segments \
+  --input /path/to/segmented_bags_or_zip \
+  --output-dir outputs/gril/segmented_calib \
+  --t-z-prior-m 0.48
+```
+
+For dual-LiDAR vehicles (especially center-IMU counter-steering rigs), run the
+joint `2 × L2I + L2L` segmented pipeline (`calibrate-dual-segments`) with gap
+recovery, common-mode vs differential uncertainty decomposition, colored `.pcd`
+exports, and 4-panel visual diagnostics (`fig1..fig4` +
+`diagnostics/dual_calibration_review.html`; pass `--deskew-refine` when extreme
+yaw rates distort individual scans):
+
+```bash
+python3 -m lidar2imu.cli calibrate-dual-segments \
+  --input /path/to/segmented_bags_or_zip \
+  --l2l-extrinsic-yaml /path/to/left_front_right_back_extrinsics.yaml \
+  --output-dir outputs/gril/dual_segmented_calib
+```
 ## 5. Review outputs
 
 ```text
