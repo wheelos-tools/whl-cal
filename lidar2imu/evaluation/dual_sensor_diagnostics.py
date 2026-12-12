@@ -788,6 +788,7 @@ def _accumulate_imu_submap(
     T_LI: np.ndarray,
     tau_s: float,
     point_stride: int = 3,
+    min_lidar_xy_m: float = 0.0,
 ) -> np.ndarray:
     scan_phys = access.scan_t_s + tau_s
     indices = np.where((scan_phys >= t_start) & (scan_phys <= t_end))[0]
@@ -802,6 +803,12 @@ def _accumulate_imu_submap(
             continue
         xyz_l = xyz_l[::point_stride]
         pt_t = pt_t[::point_stride]
+        if min_lidar_xy_m > 0.0:
+            keep_l = np.linalg.norm(xyz_l[:, :2], axis=1) >= min_lidar_xy_m
+            xyz_l = xyz_l[keep_l]
+            pt_t = pt_t[keep_l]
+            if len(xyz_l) == 0:
+                continue
         xyz_i = xyz_l @ R_LI.T + T_LI
         xyz_i, pt_t_f = _filter_range(
             xyz_i, pt_t, min_xy_m=2.5, max_xy_m=38.0, min_z_m=-2.0, max_z_m=5.0

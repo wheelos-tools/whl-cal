@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import math
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -41,19 +42,34 @@ import yaml
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation as Rot
 
+from common.evaluation import write_table_csv
+from lidar2imu.algorithms.gril.full_runner import NativeFullRunConfig, run_full_native
+from lidar2imu.algorithms.preint_calib import (
+    PreintCalibConfig,
+    solve_preint_multi_lidar_joint,
+    solve_preint_multi_segment,
+)
 from lidar2imu.evaluation.dual_sensor_diagnostics import (
     FastCanonicalScanAccess,
     _filter_range,
     _fit_ground_plane_ransac,
 )
+from lidar2imu.evaluation.frontend_trace import summarize_frontend_data_accounting
+from lidar2imu.evaluation.paradigm import write_lidar2imu_paradigm_outputs
 from lidar2imu.evaluation.quality_gates import (
     _interp_vec3,
     _project_so3,
     _rotation_error_deg,
     _skew,
     _zero_phase_smooth,
+    evaluate_run_quality_gates,
     parse_batch_trace_arrays,
     parse_detailed_gril_result,
+)
+from lidar2imu.segmentation import (
+    SegmentScreeningConfig,
+    prepare_dual_segmented_inputs,
+    prepare_multi_segmented_inputs,
 )
 from lidar2lidar.extrinsic_io import extrinsics_filename, save_extrinsics_yaml
 from lidar2lidar.lie import information_left_to_right, se3_log6, so3_right_jacobian
@@ -1585,6 +1601,7 @@ def _solve_turn_imu_ba_v3(
     batch_a: dict[str, Any],
     batch_b: dict[str, Any],
     cfg: JointCalibrationConfig,
+    segment_batches: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """v3: Tightly-coupled 100 Hz IMU-preintegrated dual-LiDAR plane BA over turn
     windows + velocity-level kinematic consistency + static L2L + gravity + gyro.
@@ -1621,6 +1638,15 @@ def _solve_turn_imu_ba_v3(
         t_start = float(tw["table"]["t0"][0])
         t_end = t_start + float(tw["rel_end_s"] - tw["rel_start_s"])
         t_samples = np.linspace(t_start, t_end, 5, dtype=np.float64)
+        seg_b = (
+            segment_batches[int(tw.get("segment_index", 0))]
+            if segment_batches is not None
+            else {"batch_a": batch_a, "batch_b": batch_b}
+        )
+        ba_seg = seg_b["batch_a"]
+        bb_seg = seg_b["batch_b"]
+        tau_a_seg = float(seg_b.get("tau_a_init", screened["tau_a_init"]))
+        tau_b_seg = float(seg_b.get("tau_b_init", screened["tau_b_init"]))
 
         # Local LiDAR velocities interpolated from batch_a / batch_b
         def _local_v(batch: dict[str, Any], tau_est: float) -> np.ndarray:
@@ -1630,27 +1656,50 @@ def _solve_turn_imu_ba_v3(
         turn_vel_samples.append(
             {
                 "t": t_samples,
-                "va_local": _local_v(batch_a, screened["tau_a_init"]),
-                "vb_local": _local_v(batch_b, screened["tau_b_init"]),
+                "va_local": _local_v(ba_seg, tau_a_seg),
+                "vb_local": _local_v(bb_seg, tau_b_seg),
             }
         )
 
-    # Precompute full-drive gyro alignment samples (30 Hz interpolated)
-    ta_grid = batch_a["lid_t"]
-    tb_grid = batch_b["lid_t"]
-    w_la_sm = _zero_phase_smooth(batch_a["lid_w"], window=5)
-    w_lb_sm = _zero_phase_smooth(batch_b["lid_w"], window=5)
-    # Finite-diff angular acc of IMU for analytical tau Jacobian in gyro term
-    dt_imu = max(1e-4, float(np.median(np.diff(batch_a["imu_t"]))))
-    w_imu_raw = batch_a["imu_w"] - screened["bg_mean"]
-    w_imu_sm = _zero_phase_smooth(w_imu_raw, window=5)
-    dw_imu_dt = np.gradient(w_imu_sm, dt_imu, axis=0)
-
-    # Subsample gyro evaluation times across active segments for speed (<= 450 pts)
-    step_ga = max(1, len(ta_grid) // 400)
-    step_gb = max(1, len(tb_grid) // 400)
-    ga_idx = np.arange(10, max(11, len(ta_grid) - 10), step_ga)
-    gb_idx = np.arange(10, max(11, len(tb_grid) - 10), step_gb)
+    # Precompute per-segment gyro alignment samples (30 Hz interpolated) without
+    # smoothing or differentiating across segment gaps.
+    seg_source_list = (
+        segment_batches
+        if segment_batches is not None
+        else [{"batch_a": batch_a, "batch_b": batch_b, "bg_mean": screened["bg_mean"]}]
+    )
+    gyro_eval_chunks: list[dict[str, Any]] = []
+    total_gyro_pts_per_side = 400
+    per_seg_cap = max(20, total_gyro_pts_per_side // max(1, len(seg_source_list)))
+    for sb in seg_source_list:
+        ba_s = sb["batch_a"]
+        bb_s = sb["batch_b"]
+        bg_s = np.asarray(sb.get("bg_mean", screened["bg_mean"]), dtype=np.float64)
+        ta_s = ba_s["lid_t"]
+        tb_s = bb_s["lid_t"]
+        wla_s = _zero_phase_smooth(ba_s["lid_w"], window=5)
+        wlb_s = _zero_phase_smooth(bb_s["lid_w"], window=5)
+        dt_i = max(1e-4, float(np.median(np.diff(ba_s["imu_t"]))))
+        w_imu_raw = ba_s["imu_w"] - bg_s
+        w_imu_s = _zero_phase_smooth(w_imu_raw, window=5)
+        dw_imu_s = np.gradient(w_imu_s, dt_i, axis=0)
+        step_ga = max(1, len(ta_s) // per_seg_cap)
+        step_gb = max(1, len(tb_s) // per_seg_cap)
+        ga_i = np.arange(10, max(11, len(ta_s) - 10), step_ga)
+        gb_i = np.arange(10, max(11, len(tb_s) - 10), step_gb)
+        gyro_eval_chunks.append(
+            {
+                "imu_t": ba_s["imu_t"],
+                "w_imu_sm": w_imu_s,
+                "dw_imu_dt": dw_imu_s,
+                "ta_grid": ta_s,
+                "tb_grid": tb_s,
+                "w_la_sm": wla_s,
+                "w_lb_sm": wlb_s,
+                "ga_idx": ga_i,
+                "gb_idx": gb_i,
+            }
+        )
 
     z_cm_v2 = 0.5 * float(T_IA_curr[2, 3] + T_IB_curr[2, 3])
 
@@ -1668,13 +1717,16 @@ def _solve_turn_imu_ba_v3(
         R_IA: np.ndarray, tau_a: float, R_IB: np.ndarray, tau_b: float
     ) -> float:
         errs = []
-        for idx_arr, t_l_arr, w_l_arr, R_Ik, tau_k in (
-            (ga_idx, ta_grid, w_la_sm, R_IA, tau_a),
-            (gb_idx, tb_grid, w_lb_sm, R_IB, tau_b),
-        ):
-            w_i_q = _interp_vec3(batch_a["imu_t"], w_imu_sm, t_l_arr[idx_arr] + tau_k)
-            w_l_rot = w_l_arr[idx_arr] @ R_Ik.T
-            errs.append(np.sum((w_l_rot - w_i_q) ** 2, axis=1))
+        for gc in gyro_eval_chunks:
+            for idx_arr, t_l_arr, w_l_arr, R_Ik, tau_k in (
+                (gc["ga_idx"], gc["ta_grid"], gc["w_la_sm"], R_IA, tau_a),
+                (gc["gb_idx"], gc["tb_grid"], gc["w_lb_sm"], R_IB, tau_b),
+            ):
+                if len(idx_arr) == 0:
+                    continue
+                w_i_q = _interp_vec3(gc["imu_t"], gc["w_imu_sm"], t_l_arr[idx_arr] + tau_k)
+                w_l_rot = w_l_arr[idx_arr] @ R_Ik.T
+                errs.append(np.sum((w_l_rot - w_i_q) ** 2, axis=1))
         return float(np.sqrt(np.mean(np.concatenate(errs))))
 
     v2_gyro_rmse = _full_gyro_rmse(
@@ -2102,26 +2154,31 @@ def _solve_turn_imu_ba_v3(
                         Jgb[:, 6:9] = -w_grav * (P_tan @ _skew(nb_i))
                         jac_chunks.append(Jgb)
 
-                # Full-drive 3D gyro alignment
-                for idx_arr, t_l_arr, w_l_arr, R_Ik, tau_k, rot_col, tau_col in (
-                    (ga_idx, ta_grid, w_la_sm, R_IA, tau_a, 0, 12),
-                    (gb_idx, tb_grid, w_lb_sm, R_IB, tau_b, 6, 13),
-                ):
-                    t_q = t_l_arr[idx_arr] + tau_k
-                    w_i_q = _interp_vec3(batch_a["imu_t"], w_imu_sm, t_q)
-                    dw_i_q = _interp_vec3(batch_a["imu_t"], dw_imu_dt, t_q)
-                    w_l_rot = w_l_arr[idx_arr] @ R_Ik.T
-                    w_g_eff = w_gyro / math.sqrt(max(1.0, len(idx_arr) / 60.0))
-                    res_chunks.append(w_g_eff * (w_l_rot - w_i_q).reshape(-1))
-                    if compute_jac:
-                        m_g = len(idx_arr)
-                        J_gy = np.zeros((m_g * 3, n_p), dtype=np.float64)
-                        for k_row in range(m_g):
-                            J_gy[3 * k_row : 3 * k_row + 3, rot_col : rot_col + 3] = (
-                                -w_g_eff * _skew(w_l_rot[k_row])
-                            )
-                        J_gy[:, tau_col] = (-w_g_eff * dw_i_q).reshape(-1)
-                        jac_chunks.append(J_gy)
+                # Full-drive 3D gyro alignment (per segment without cross-gap diff)
+                total_ga = sum(len(gc["ga_idx"]) for gc in gyro_eval_chunks)
+                total_gb = sum(len(gc["gb_idx"]) for gc in gyro_eval_chunks)
+                for gc in gyro_eval_chunks:
+                    for idx_arr, t_l_arr, w_l_arr, tot_m, R_Ik, tau_k, rot_col, tau_col in (
+                        (gc["ga_idx"], gc["ta_grid"], gc["w_la_sm"], total_ga, R_IA, tau_a, 0, 12),
+                        (gc["gb_idx"], gc["tb_grid"], gc["w_lb_sm"], total_gb, R_IB, tau_b, 6, 13),
+                    ):
+                        if len(idx_arr) == 0:
+                            continue
+                        t_q = t_l_arr[idx_arr] + tau_k
+                        w_i_q = _interp_vec3(gc["imu_t"], gc["w_imu_sm"], t_q)
+                        dw_i_q = _interp_vec3(gc["imu_t"], gc["dw_imu_dt"], t_q)
+                        w_l_rot = w_l_arr[idx_arr] @ R_Ik.T
+                        w_g_eff = w_gyro / math.sqrt(max(1.0, tot_m / 60.0))
+                        res_chunks.append(w_g_eff * (w_l_rot - w_i_q).reshape(-1))
+                        if compute_jac:
+                            m_g = len(idx_arr)
+                            J_gy = np.zeros((m_g * 3, n_p), dtype=np.float64)
+                            for k_row in range(m_g):
+                                J_gy[3 * k_row : 3 * k_row + 3, rot_col : rot_col + 3] = (
+                                    -w_g_eff * _skew(w_l_rot[k_row])
+                                )
+                            J_gy[:, tau_col] = (-w_g_eff * dw_i_q).reshape(-1)
+                            jac_chunks.append(J_gy)
 
                 # Locked z_cm + L2I temporal priors + shared-clock dtau lock
                 z_cm = 0.5 * (t_IA[2] + t_IB[2])
@@ -2706,4 +2763,1481 @@ def run_joint_dual_calibration(
                 },
             },
         )
+    # Emit unified common/evaluation paradigm artifacts alongside joint_calibration_result.yaml
+    acct_a = (
+        summarize_frontend_data_accounting(Path(run_dir_a), dataset_manifest=Path(dataset_a))
+        if (Path(run_dir_a) / "GRIL_full_frontend_trace_v1.txt").is_file()
+        else {}
+    )
+    acct_b = (
+        summarize_frontend_data_accounting(Path(run_dir_b), dataset_manifest=Path(dataset_b))
+        if (Path(run_dir_b) / "GRIL_full_frontend_trace_v1.txt").is_file()
+        else {}
+    )
+    n_a = int(len(access_a.scan_timestamps_ns))
+    n_b = int(len(access_b.scan_timestamps_ns))
+    single_row = {
+        "segment_id": "session_00",
+        "role": "train",
+        "source": f"{label_a}+{label_b}",
+        "raw_scans": n_a,
+        "retained_scans": n_a,
+        "dropped_scans": 0,
+        "duration_s": round(
+            float((access_a.scan_t_s[-1] - access_a.scan_t_s[0])) if n_a > 1 else 0.0,
+            3,
+        ),
+        "left_turn_yaw_deg": excitation_gate["metrics"].get("left_turn_deg", 0.0),
+        "right_turn_yaw_deg": excitation_gate["metrics"].get("right_turn_deg", 0.0),
+        "max_abs_wz_rad_s": excitation_gate["metrics"].get("max_abs_wz_rad_s", 0.0),
+        "acc_xy_std_m_s2": excitation_gate["metrics"].get("p95_planar_acc_m_s2", 0.0),
+        "eligible": True,
+        "skip_reasons": "",
+        "included_in_joint": True,
+        "sensor_b_scans": n_b,
+        "static_windows": len(screened["static_windows"]),
+        "turn_windows": len(screened["turn_windows"]),
+        "pre_motion_start_discarded_s": acct_a.get("pre_motion_start_discarded_s", 0.0),
+        "early_stop_truncated_s": acct_a.get("early_stop_truncated_s", 0.0),
+        "ahrs_zeroed_cross_package_duration_s": acct_a.get(
+            "ahrs_zeroed_cross_package_duration_s", 0.0
+        ),
+        "single_rotation_xyz_deg": result_a["rotation_xyz_deg"],
+        "single_translation_LI_m": result_a["translation_LI_m"],
+        "single_time_offset_s": result_a["time_offset_s"],
+        "sensor_b_acc_zeroed_s": acct_b.get("ahrs_zeroed_cross_package_duration_s", 0.0),
+    }
+    data_accounting = {
+        "session_count": 1,
+        "segment_count": 1,
+        "eligible_segment_count": 1,
+        "total_source_scans_a": n_a,
+        "total_source_scans_b": n_b,
+        "retained_in_segments_scans_a": n_a,
+        "retained_in_segments_scans_b": n_b,
+        "dropped_scans_count": 0,
+        "dropped_reason_counts": {},
+        "coverage_ratio_all_segments": 1.0,
+        "dropped_scans": [],
+    }
+    paradigm = _write_dual_paradigm(
+        output_dir=output_dir,
+        frame_imu=frame_imu,
+        frame_a=frame_a,
+        frame_b=frame_b,
+        final_sol=final_sol,
+        selected_stage=selected_stage,
+        excitation_gate=excitation_gate,
+        active_edges=active_edges,
+        screened=screened,
+        data_accounting=data_accounting,
+        segment_rows=[single_row],
+        report=report,
+        cross_segment_spread=None,
+    )
+    report["paradigm_artifacts"] = paradigm
+    (output_dir / "joint_calibration_result.yaml").write_text(
+        yaml.safe_dump(report, sort_keys=False)
+    )
     return report
+
+
+def _write_dual_paradigm(
+    *,
+    output_dir: Path,
+    frame_imu: str,
+    frame_a: str,
+    frame_b: str,
+    final_sol: dict[str, Any],
+    selected_stage: str,
+    excitation_gate: dict[str, Any],
+    active_edges: list[dict[str, Any]],
+    screened: dict[str, Any],
+    data_accounting: dict[str, Any],
+    segment_rows: list[dict[str, Any]],
+    report: dict[str, Any],
+    cross_segment_spread: dict[str, Any] | None,
+) -> dict[str, Any]:
+    healthy_edges = sum(
+        1
+        for e in active_edges
+        if not e.get("downweighted_by_weak_support", False)
+        and not e.get("consensus_outlier", False)
+        and not e.get("downweighted_by_gravity_gate", False)
+    )
+    cross_ok = True
+    if cross_segment_spread is not None and cross_segment_spread.get("segment_count", 0) >= 2:
+        cross_ok = (
+            cross_segment_spread["sensor_a_rot_spread_deg"] <= 2.5
+            and cross_segment_spread["sensor_b_rot_spread_deg"] <= 2.5
+            and cross_segment_spread["sensor_a_trans_xy_spread_m"] <= 0.35
+            and cross_segment_spread["sensor_b_trans_xy_spread_m"] <= 0.35
+        )
+    gates = [
+        {
+            "name": "data_coverage_and_retention",
+            "status": (
+                "pass"
+                if data_accounting.get("coverage_ratio_all_segments", 1.0) >= 0.90
+                else "warning"
+            ),
+            "severity": "required",
+            "evidence": (
+                f"coverage={data_accounting.get('coverage_ratio_all_segments', 1.0):.4f}, "
+                f"dropped_scans={data_accounting.get('dropped_scans_count', 0)}"
+            ),
+            "action": "Inspect diagnostics/segment_ledger.csv for dropped scans or segment splits.",
+        },
+        {
+            "name": "l2l_coupling_health",
+            "status": "pass" if healthy_edges >= 1 else "fail",
+            "severity": "required",
+            "evidence": (
+                f"healthy_edges={healthy_edges}/{len(active_edges)}, "
+                f"semantic_fallback={report.get('semantic_fallback_to_gicp', False)}"
+            ),
+            "action": "Collect static or low-speed shared-FoV structural windows.",
+        },
+        {
+            "name": "common_mode_excitation",
+            "status": "pass" if excitation_gate["verdict"] == "accepted" else "warning",
+            "severity": "required",
+            "evidence": (
+                f"verdict={excitation_gate['verdict']}, "
+                f"reasons={excitation_gate.get('reasons', [])}"
+            ),
+            "action": "Ensure bidirectional turns and planar acceleration across segments.",
+        },
+        {
+            "name": "z_cm_observability",
+            "status": "pass" if excitation_gate.get("z_cm_observable") else "warning",
+            "severity": "advisory",
+            "evidence": f"z_cm_status={excitation_gate.get('z_cm_status')}",
+            "action": "Supply surveyed z_cm_prior_m for flat-road captures.",
+        },
+        {
+            "name": "cross_segment_consistency",
+            "status": (
+                "pass"
+                if cross_segment_spread is not None
+                and cross_segment_spread.get("segment_count", 0) >= 2
+                and cross_ok
+                else ("warning" if cross_segment_spread is None or cross_segment_spread.get("segment_count", 0) < 2 else "fail")
+            ),
+            "severity": "required",
+            "evidence": str(cross_segment_spread or "single_segment_only"),
+            "action": "Inspect per-segment GRIL stability and AHRS/gravity alignment.",
+        },
+    ]
+    coarse_metrics = {
+        "selected_stage": selected_stage,
+        "segment_count": len(segment_rows),
+        "static_windows": len(screened["static_windows"]),
+        "healthy_l2l_edges": healthy_edges,
+        "gravity_windows": len(screened["gravity_windows"]),
+        "turn_windows": len(screened["turn_windows"]),
+        "coverage_ratio_all_segments": data_accounting.get(
+            "coverage_ratio_all_segments", 1.0
+        ),
+        "dropped_scans_count": data_accounting.get("dropped_scans_count", 0),
+        "common_mode_verdict": excitation_gate["verdict"],
+        "cross_segment_spread": cross_segment_spread,
+        "statuses": {g["name"]: g["status"] for g in gates},
+    }
+    fine_metrics = {
+        "final_extrinsics": report.get("final"),
+        "selected_stage": selected_stage,
+        "common_mode_excitation_metrics": excitation_gate.get("metrics", {}),
+        "cross_segment_spread": cross_segment_spread,
+        "l2l_edge_count": len(active_edges),
+        "healthy_l2l_edge_count": healthy_edges,
+    }
+    analysis_details = {
+        "joint_calibration": report,
+        "data_accounting": data_accounting,
+        "static_windows_count": len(screened.get("static_windows", [])),
+        "gravity_windows_count": len(screened.get("gravity_windows", [])),
+        "turn_windows_count": len(screened.get("turn_windows", [])),
+    }
+    # Preserve A->B extrinsic file written by _export_stage_extrinsics while
+    # emitting shared calibrated_tf.yaml and imu_a/imu_b via write_lidar2imu_paradigm_outputs.
+    pab_path = (
+        output_dir / "extrinsics" / extrinsics_filename(frame_a, frame_b)
+    )
+    extra_visuals = [
+        str((output_dir / "diagnostics" / "window_screening.yaml").resolve()),
+        str((output_dir / "diagnostics" / "l2l_edges.yaml").resolve()),
+        str((output_dir / "diagnostics" / "l2l_window_influence.yaml").resolve()),
+    ]
+    paradigm = write_lidar2imu_paradigm_outputs(
+        output_dir=output_dir,
+        module_name="lidar2imu_joint_dual_calib",
+        representation="joint_dual_lidar_imu_segmented_graph",
+        frames={"imu": frame_imu, "sensor_a": frame_a, "sensor_b": frame_b},
+        extrinsics_list=[
+            {
+                "parent_frame": frame_imu,
+                "child_frame": frame_a,
+                "matrix": final_sol["T_I_A"],
+                "metadata": {
+                    "time_offset_s": float(final_sol["tau_a_s"]),
+                    "stage": selected_stage,
+                },
+            },
+            {
+                "parent_frame": frame_imu,
+                "child_frame": frame_b,
+                "matrix": final_sol["T_I_B"],
+                "metadata": {
+                    "time_offset_s": float(final_sol["tau_b_s"]),
+                    "stage": selected_stage,
+                },
+            },
+        ],
+        data_accounting=data_accounting,
+        segment_rows=segment_rows,
+        gates=gates,
+        coarse_metrics=coarse_metrics,
+        fine_metrics=fine_metrics,
+        pass_recommendation="verify_with_independent_dual_holdout_diagnostics",
+        review_recommendation="inspect_segment_ledger_and_excitation_before_use",
+        fail_recommendation="reject_joint_extrinsics_and_fix_diagnosed_issues",
+        extra_visual_artifacts=extra_visuals,
+        analysis_details=analysis_details,
+    )
+    # Re-write sensor_a -> sensor_b extrinsic in extrinsics/ to ensure it stays present
+    save_extrinsics_yaml(
+        str(pab_path),
+        parent_frame=frame_a,
+        child_frame=frame_b,
+        matrix=final_sol["T_A_B"],
+        metadata={
+            "relative_time_offset_s": float(final_sol["tau_a_s"] - final_sol["tau_b_s"]),
+            "stage": selected_stage,
+        },
+    )
+    if data_accounting.get("dropped_scans"):
+        write_table_csv(
+            output_dir / "diagnostics" / "dropped_scans.csv",
+            data_accounting["dropped_scans"],
+        )
+    return paradigm
+
+
+@dataclass(frozen=True)
+class DualSegmentSpec:
+    segment_id: str
+    dataset_a: Path
+    run_dir_a: Path
+    dataset_b: Path
+    run_dir_b: Path
+    screening: dict[str, Any] | None = None
+
+
+def run_joint_dual_calibration_segmented(
+    *,
+    output_dir: Path,
+    segments: list[DualSegmentSpec] | None = None,
+    inputs_a: list[tuple[Path, ...]] | None = None,
+    inputs_b: list[tuple[Path, ...]] | None = None,
+    input_type: str = "record",
+    lidar_topic_a: str = "/apollo/sensor/hesai/left_front/PointCloud2",
+    lidar_topic_b: str = "/apollo/sensor/hesai/right_back/PointCloud2",
+    imu_topic: str = "/apollo/sensor/gnss/imu",
+    scan_lines_a: int = 32,
+    scan_lines_b: int = 32,
+    gril_config_a: Path | None = None,
+    gril_config_b: Path | None = None,
+    executable: Path | None = None,
+    batch_executable: Path | None = None,
+    core_record_ingress: Path | None = None,
+    screening_cfg: SegmentScreeningConfig = SegmentScreeningConfig(),
+    label_a: str = "left_front",
+    label_b: str = "right_back",
+    mode: str = "v2",
+    config: JointCalibrationConfig = JointCalibrationConfig(),
+    eof_policy: str = "calibrate",
+    ahrs_imu_hz: int = 100,
+    ahrs_dt_mode: str = "continuous",
+    odom_ground_mode: str = "disabled",
+    ikd_rebuild: str = "sync",
+    cleanup_native_input: bool = True,
+    solver_mode: str = "preint",
+    share_time_offset: bool = False,
+    reuse_frontend_runs_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run segmented dual-LiDAR joint calibration under the shared paradigm."""
+    if solver_mode not in {"preint", "gril"}:
+        raise ValueError(f"Unsupported solver_mode: {solver_mode!r}")
+    output_dir = Path(output_dir)
+    diag_dir = output_dir / "diagnostics"
+    ext_dir = output_dir / "extrinsics"
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    ext_dir.mkdir(parents=True, exist_ok=True)
+
+    data_accounting: dict[str, Any]
+    segment_ledger_rows: list[dict[str, Any]] = []
+    active_specs: list[DualSegmentSpec] = []
+
+    if segments is not None:
+        if not segments:
+            raise ValueError("segments must not be empty")
+        active_specs = list(segments)
+        data_accounting = {
+            "session_count": len(active_specs),
+            "segment_count": len(active_specs),
+            "eligible_segment_count": len(active_specs),
+            "rejected_segment_count": 0,
+            "coverage_ratio_all_segments": 1.0,
+            "dropped_scans_count": 0,
+            "dropped_reason_counts": {},
+            "dropped_scans": [],
+        }
+    else:
+        if (
+            inputs_a is None
+            or inputs_b is None
+            or gril_config_a is None
+            or gril_config_b is None
+            or executable is None
+        ):
+            raise ValueError(
+                "Raw segmented dual calibration requires inputs_a, inputs_b, "
+                "gril_config_a, gril_config_b, and executable"
+            )
+        dual_ledger = prepare_dual_segmented_inputs(
+            inputs_a=inputs_a,
+            inputs_b=inputs_b,
+            input_type=input_type,
+            lidar_topic_a=lidar_topic_a,
+            lidar_topic_b=lidar_topic_b,
+            imu_topic=imu_topic,
+            scan_lines_a=scan_lines_a,
+            scan_lines_b=scan_lines_b,
+            output_dir=output_dir / "dual_segments",
+            core_record_ingress=core_record_ingress,
+            config=screening_cfg,
+        )
+        data_accounting = dict(dual_ledger["data_accounting"])
+        data_accounting["coverage_ratio_all_segments"] = min(
+            data_accounting.get("coverage_ratio_a", 1.0),
+            data_accounting.get("coverage_ratio_b", 1.0),
+        )
+        for seg in dual_ledger["segments"]:
+            seg_id = seg["segment_id"]
+            scr = seg["screening"]
+            ds_a_path = Path(seg["dataset_a_manifest"])
+            ds_b_path = Path(seg["dataset_b_manifest"])
+            run_a_dir = ds_a_path.parent.parent / "gril_run"
+            run_b_dir = ds_b_path.parent.parent / "gril_run"
+            if not scr["eligible"]:
+                segment_ledger_rows.append(
+                    {
+                        "segment_id": seg_id,
+                        "role": "train",
+                        "source": seg["source_label"],
+                        "raw_scans": scr["scan_count"],
+                        "retained_scans": scr["scan_count"],
+                        "dropped_scans": 0,
+                        "duration_s": scr["duration_s"],
+                        "left_turn_yaw_deg": scr["left_turn_yaw_deg"],
+                        "right_turn_yaw_deg": scr["right_turn_yaw_deg"],
+                        "max_abs_wz_rad_s": scr["max_abs_wz_rad_s"],
+                        "acc_xy_std_m_s2": scr["acc_xy_std_m_s2"],
+                        "imu_disp_minus_meas_med_ms": scr.get(
+                            "imu_disp_minus_meas_med_ms", 0.0
+                        ),
+                        "imu_disp_minus_meas_span_ms": scr.get(
+                            "imu_disp_minus_meas_span_ms", 0.0
+                        ),
+                        "eligible": False,
+                        "skip_reasons": ";".join(scr["skip_reasons"]),
+                        "included_in_joint": False,
+                        "gril_status": "skipped_screening",
+                    }
+                )
+                continue
+            ok_pair = True
+            fail_reasons: list[str] = []
+            resolved_dirs: dict[str, Path] = {}
+            for side_tag, side_name, ds_p, gril_cfg, r_dir in (
+                ("sensor_a", label_a, ds_a_path, gril_config_a, run_a_dir),
+                ("sensor_b", label_b, ds_b_path, gril_config_b, run_b_dir),
+            ):
+                reused = None
+                if reuse_frontend_runs_dir is not None:
+                    cand = (
+                        Path(reuse_frontend_runs_dir)
+                        / "dual_segments"
+                        / "segments"
+                        / seg_id
+                        / side_tag
+                        / "gril_run"
+                    )
+                    if (cand / "GRIL_batch_trace_v1.txt").is_file():
+                        reused = cand
+                if reused is not None:
+                    resolved_dirs[side_tag] = reused
+                    continue
+                try:
+                    run_full_native(
+                        NativeFullRunConfig(
+                            dataset=ds_p,
+                            gril_config=gril_cfg,
+                            executable=executable,
+                            output_dir=r_dir,
+                            batch_executable=batch_executable,
+                            ikd_rebuild=ikd_rebuild,
+                            odom_ground_mode=odom_ground_mode,
+                            ahrs_imu_hz=ahrs_imu_hz,
+                            ahrs_dt_mode=ahrs_dt_mode,
+                            eof_policy=eof_policy,
+                            cleanup_native_input=cleanup_native_input,
+                        )
+                    )
+                    resolved_dirs[side_tag] = r_dir
+                except subprocess.CalledProcessError:
+                    ok_pair = False
+                    fail_reasons.append(f"{side_name}_gril_failed")
+            if not ok_pair:
+                segment_ledger_rows.append(
+                    {
+                        "segment_id": seg_id,
+                        "role": "train",
+                        "source": seg["source_label"],
+                        "raw_scans": scr["scan_count"],
+                        "retained_scans": scr["scan_count"],
+                        "dropped_scans": 0,
+                        "duration_s": scr["duration_s"],
+                        "left_turn_yaw_deg": scr["left_turn_yaw_deg"],
+                        "right_turn_yaw_deg": scr["right_turn_yaw_deg"],
+                        "max_abs_wz_rad_s": scr["max_abs_wz_rad_s"],
+                        "acc_xy_std_m_s2": scr["acc_xy_std_m_s2"],
+                        "imu_disp_minus_meas_med_ms": scr.get(
+                            "imu_disp_minus_meas_med_ms", 0.0
+                        ),
+                        "imu_disp_minus_meas_span_ms": scr.get(
+                            "imu_disp_minus_meas_span_ms", 0.0
+                        ),
+                        "eligible": True,
+                        "skip_reasons": ";".join(fail_reasons),
+                        "included_in_joint": False,
+                        "gril_status": "failed_frontend",
+                    }
+                )
+                continue
+            active_specs.append(
+                DualSegmentSpec(
+                    segment_id=seg_id,
+                    dataset_a=ds_a_path,
+                    run_dir_a=resolved_dirs["sensor_a"],
+                    dataset_b=ds_b_path,
+                    run_dir_b=resolved_dirs["sensor_b"],
+                    screening=scr,
+                )
+            )
+
+    if not active_specs:
+        raise RuntimeError("No eligible completed dual-LiDAR segments available")
+
+    # Pool per-segment L2I estimates, static/gravity/turn windows strictly per segment
+    all_static: list[dict[str, Any]] = []
+    all_static_log: list[dict[str, Any]] = []
+    all_gravity: list[dict[str, Any]] = []
+    all_turns: list[dict[str, Any]] = []
+    all_turn_log: list[dict[str, Any]] = []
+    segment_batches: list[dict[str, Any]] = []
+    traces_a: list[Path] = []
+    traces_b: list[Path] = []
+
+    res_a_list: list[dict[str, Any]] = []
+    res_b_list: list[dict[str, Any]] = []
+    H_rot_a_sum = np.zeros((3, 3), dtype=np.float64)
+    H_trans_a_sum = np.zeros((3, 3), dtype=np.float64)
+    H_rot_b_sum = np.zeros((3, 3), dtype=np.float64)
+    H_trans_b_sum = np.zeros((3, 3), dtype=np.float64)
+    T_IA_inits: list[np.ndarray] = []
+    T_IB_inits: list[np.ndarray] = []
+    tau_a_inits: list[float] = []
+    tau_b_inits: list[float] = []
+    bg_means: list[np.ndarray] = []
+    ba_means: list[np.ndarray] = []
+    frame_imu = "imu"
+    frame_a = label_a
+    frame_b = label_b
+
+    for seg_idx, spec in enumerate(active_specs):
+        acc_a = FastCanonicalScanAccess(spec.dataset_a)
+        acc_b = FastCanonicalScanAccess(spec.dataset_b)
+        if seg_idx == 0:
+            frame_imu = acc_a.imu_frame
+            frame_a = (
+                acc_a.lidar_frame
+                if acc_a.lidar_frame != acc_b.lidar_frame
+                else label_a
+            )
+            frame_b = (
+                acc_b.lidar_frame
+                if acc_a.lidar_frame != acc_b.lidar_frame
+                else label_b
+            )
+        tr_a_path = spec.run_dir_a / "GRIL_batch_trace_v1.txt"
+        tr_b_path = spec.run_dir_b / "GRIL_batch_trace_v1.txt"
+        traces_a.append(tr_a_path)
+        traces_b.append(tr_b_path)
+        ba = parse_batch_trace_arrays(tr_a_path)
+        bb = parse_batch_trace_arrays(tr_b_path)
+
+        if solver_mode == "preint":
+            pre_seg_cfg = PreintCalibConfig(share_time_offset=True)
+            ra = solve_preint_multi_segment([tr_a_path], pre_seg_cfg)["result"]
+            rb = solve_preint_multi_segment([tr_b_path], pre_seg_cfg)["result"]
+        else:
+            ra = parse_detailed_gril_result(spec.run_dir_a / "GRIL_Calib_result.txt")
+            rb = parse_detailed_gril_result(spec.run_dir_b / "GRIL_Calib_result.txt")
+        res_a_list.append(ra)
+        res_b_list.append(rb)
+
+        scr_seg = screen_joint_calibration_windows(
+            acc_a,
+            acc_b,
+            ra,
+            rb,
+            ba,
+            bb,
+            config,
+            include_turn_windows=(solver_mode == "gril" and mode in {"v3", "all"}),
+        )
+        T_IA_inits.append(scr_seg["T_I_A_init"])
+        T_IB_inits.append(scr_seg["T_I_B_init"])
+        tau_a_inits.append(float(scr_seg["tau_a_init"]))
+        tau_b_inits.append(float(scr_seg["tau_b_init"]))
+        bg_means.append(scr_seg["bg_mean"])
+        ba_means.append(scr_seg["ba_mean"])
+        segment_batches.append(
+            {
+                "segment_id": spec.segment_id,
+                "batch_a": ba,
+                "batch_b": bb,
+                "tau_a_init": float(scr_seg["tau_a_init"]),
+                "tau_b_init": float(scr_seg["tau_b_init"]),
+                "bg_mean": scr_seg["bg_mean"],
+            }
+        )
+
+        Hra, Hta = _compute_l2i_anisotropic_info(ra, ba, config)
+        Hrb, Htb = _compute_l2i_anisotropic_info(rb, bb, config)
+        H_rot_a_sum += Hra
+        H_trans_a_sum += Hta
+        H_rot_b_sum += Hrb
+        H_trans_b_sum += Htb
+
+        for w in scr_seg["static_windows"]:
+            w_copy = dict(w)
+            w_copy["segment_id"] = spec.segment_id
+            w_copy["window_id"] = f"{spec.segment_id}_{w['window_id']}"
+            all_static.append(w_copy)
+        for lg in scr_seg["static_screening_log"]:
+            all_static_log.append({**lg, "segment_id": spec.segment_id})
+        for gw in scr_seg["gravity_windows"]:
+            all_gravity.append({**gw, "segment_id": spec.segment_id})
+        for tw in scr_seg["turn_windows"]:
+            tw_copy = dict(tw)
+            tw_copy["segment_index"] = seg_idx
+            tw_copy["segment_id"] = spec.segment_id
+            tw_copy["window_id"] = f"{spec.segment_id}_{tw['window_id']}"
+            all_turns.append(tw_copy)
+        for tl in scr_seg["turn_screening_log"]:
+            all_turn_log.append({**tl, "segment_id": spec.segment_id})
+
+        acct_a = (
+            summarize_frontend_data_accounting(
+                spec.run_dir_a, dataset_manifest=spec.dataset_a
+            )
+            if (spec.run_dir_a / "GRIL_full_frontend_trace_v1.txt").is_file()
+            else {}
+        )
+        acct_b = (
+            summarize_frontend_data_accounting(
+                spec.run_dir_b, dataset_manifest=spec.dataset_b
+            )
+            if (spec.run_dir_b / "GRIL_full_frontend_trace_v1.txt").is_file()
+            else {}
+        )
+        qg_a = (
+            evaluate_run_quality_gates(spec.run_dir_a)
+            if (spec.run_dir_a / "GRIL_batch_trace_v1.txt").is_file()
+            else {}
+        )
+        qg_b = (
+            evaluate_run_quality_gates(spec.run_dir_b)
+            if (spec.run_dir_b / "GRIL_batch_trace_v1.txt").is_file()
+            else {}
+        )
+        exc_seg = evaluate_common_mode_excitation_gate(ba, [], config)
+        n_a = int(len(acc_a.scan_timestamps_ns))
+        scr_meta = spec.screening or {}
+        segment_ledger_rows.append(
+            {
+                "segment_id": spec.segment_id,
+                "role": "train",
+                "source": f"{label_a}+{label_b}",
+                "raw_scans": scr_meta.get("scan_count", n_a),
+                "retained_scans": n_a,
+                "dropped_scans": 0,
+                "duration_s": scr_meta.get(
+                    "duration_s",
+                    round(float(acc_a.scan_t_s[-1] - acc_a.scan_t_s[0]), 3)
+                    if n_a > 1
+                    else 0.0,
+                ),
+                "left_turn_yaw_deg": exc_seg["metrics"].get("left_turn_deg", 0.0),
+                "right_turn_yaw_deg": exc_seg["metrics"].get("right_turn_deg", 0.0),
+                "max_abs_wz_rad_s": exc_seg["metrics"].get("max_abs_wz_rad_s", 0.0),
+                "acc_xy_std_m_s2": exc_seg["metrics"].get("p95_planar_acc_m_s2", 0.0),
+                "imu_disp_minus_meas_med_ms": scr_meta.get(
+                    "imu_disp_minus_meas_med_ms", 0.0
+                ),
+                "imu_disp_minus_meas_span_ms": scr_meta.get(
+                    "imu_disp_minus_meas_span_ms", 0.0
+                ),
+                "eligible": True,
+                "skip_reasons": "",
+                "included_in_joint": True,
+                "gril_status": "completed",
+                "static_windows": len(scr_seg["static_windows"]),
+                "turn_windows": len(scr_seg["turn_windows"]),
+                "gate_state_a": qg_a.get("state", "unknown"),
+                "gate_state_b": qg_b.get("state", "unknown"),
+                "pre_motion_start_discarded_s": acct_a.get(
+                    "pre_motion_start_discarded_s", 0.0
+                ),
+                "early_stop_truncated_s": acct_a.get("early_stop_truncated_s", 0.0),
+                "ahrs_zeroed_cross_package_duration_s": acct_a.get(
+                    "ahrs_zeroed_cross_package_duration_s", 0.0
+                ),
+                "sensor_b_ahrs_zeroed_s": acct_b.get(
+                    "ahrs_zeroed_cross_package_duration_s", 0.0
+                ),
+                "single_rotation_xyz_deg": ra["rotation_xyz_deg"],
+                "single_translation_LI_m": ra["translation_LI_m"],
+                "single_time_offset_s": ra["time_offset_s"],
+            }
+        )
+
+    if not all_static:
+        raise RuntimeError(
+            "No valid static shared-FoV windows found across dual-LiDAR segments"
+        )
+
+    def _mean_se3(mats: list[np.ndarray]) -> np.ndarray:
+        t_mean = np.mean([m[:3, 3] for m in mats], axis=0)
+        r_vecs = [Rot.from_matrix(_project_so3(m[:3, :3])).as_rotvec() for m in mats]
+        r_mean = Rot.from_rotvec(np.mean(r_vecs, axis=0)).as_matrix()
+        return _se3_from_rt(r_mean, t_mean)
+
+    n_seg = float(len(active_specs))
+    T_IA_mean = _mean_se3(T_IA_inits)
+    T_IB_mean = _mean_se3(T_IB_inits)
+    screened = {
+        "T_I_A_init": T_IA_mean,
+        "T_I_B_init": T_IB_mean,
+        "T_AB_init": np.linalg.inv(T_IA_mean) @ T_IB_mean,
+        "tau_a_init": float(np.mean(tau_a_inits)),
+        "tau_b_init": float(np.mean(tau_b_inits)),
+        "bg_mean": np.mean(bg_means, axis=0),
+        "ba_mean": np.mean(ba_means, axis=0),
+        "static_windows": all_static,
+        "static_screening_log": all_static_log,
+        "gravity_windows": all_gravity,
+        "turn_windows": all_turns,
+        "turn_screening_log": all_turn_log,
+    }
+    info_scale = 1.0 / math.sqrt(max(1.0, n_seg))
+    H_rot_a = H_rot_a_sum * info_scale
+    H_trans_a = H_trans_a_sum * info_scale
+    H_rot_b = H_rot_b_sum * info_scale
+    H_trans_b = H_trans_b_sum * info_scale
+
+    stages: dict[str, Any] = {}
+    selected_stage = "v1"
+    edges_v1 = _evaluate_l2l_edges_gicp(screened)
+    sol_v1 = _solve_anisotropic_factor_graph(
+        screened=screened,
+        l2l_edges=edges_v1,
+        H_rot_a=H_rot_a,
+        H_trans_a=H_trans_a,
+        H_rot_b=H_rot_b,
+        H_trans_b=H_trans_b,
+        cfg=config,
+    )
+    stages["v1"] = _solution_summary("v1_anisotropic_gicp_graph", sol_v1, screened)
+    final_sol = sol_v1
+
+    edges_v2: list[dict[str, Any]] = []
+    semantic_failures: list[dict[str, Any]] = []
+    if mode in {"v2", "v3", "all"}:
+        edges_v2 = _evaluate_l2l_edges_semantic(
+            screened, sol_v1["T_A_B"], config, failures=semantic_failures
+        )
+        if edges_v2:
+            sol_v2 = _solve_anisotropic_factor_graph(
+                screened=screened,
+                l2l_edges=edges_v2,
+                H_rot_a=H_rot_a,
+                H_trans_a=H_trans_a,
+                H_rot_b=H_rot_b,
+                H_trans_b=H_trans_b,
+                cfg=config,
+                T_I_A_init=sol_v1["T_I_A"],
+                T_I_B_init=sol_v1["T_I_B"],
+            )
+            stages["v2"] = _solution_summary(
+                "v2_semantic_reflectivity_3dfov_graph", sol_v2, screened
+            )
+            final_sol = sol_v2
+            selected_stage = "v2"
+
+    if solver_mode == "preint":
+        active_edges_pre = edges_v2 if edges_v2 else edges_v1
+        tagged_edges = [
+            {**e, "sensor_a": label_a, "sensor_b": label_b} for e in active_edges_pre
+        ]
+        preint_joint = solve_preint_multi_lidar_joint(
+            {label_a: traces_a, label_b: traces_b},
+            l2l_edges=tagged_edges,
+            z_cm_prior_m=config.z_cm_prior_m,
+            z_cm_prior_sigma_m=config.z_cm_prior_sigma_m,
+            rotation_seeds={
+                label_a: final_sol["T_I_A"][:3, :3],
+                label_b: final_sol["T_I_B"][:3, :3],
+            },
+            translation_seeds={
+                label_a: final_sol["T_I_A"][:3, 3],
+                label_b: final_sol["T_I_B"][:3, 3],
+            },
+            cfg=PreintCalibConfig(share_time_offset=share_time_offset),
+        )
+        sa = preint_joint["sensors"][label_a]
+        sb = preint_joint["sensors"][label_b]
+        T_IA_p = np.asarray(sa["T_I_L"], dtype=np.float64)
+        T_IB_p = np.asarray(sb["T_I_L"], dtype=np.float64)
+        sol_pre = {
+            "T_I_A": T_IA_p,
+            "T_I_B": T_IB_p,
+            "T_A_B": np.linalg.inv(T_IA_p) @ T_IB_p,
+            "tau_a_s": float(sa["time_offset_s"]),
+            "tau_b_s": float(sb["time_offset_s"]),
+            "observability": preint_joint["observability"],
+            "solver": {
+                "solver": "windowed_se3_preintegration",
+                "cost_initial": preint_joint["cost_initial"],
+                "cost_final": preint_joint["cost_final"],
+                "solver_usable": preint_joint["solver_usable"],
+            },
+        }
+        stages["preint_joint"] = _solution_summary(
+            "preint_joint_se3_and_l2l_graph", sol_pre, screened
+        )
+        final_sol = sol_pre
+        selected_stage = "preint_joint"
+    elif mode in {"v3", "all"}:
+        sol_v3 = _solve_turn_imu_ba_v3(
+            screened=screened,
+            v2_solution=final_sol,
+            l2l_edges=edges_v2 if edges_v2 else edges_v1,
+            H_rot_a=H_rot_a,
+            H_trans_a=H_trans_a,
+            H_rot_b=H_rot_b,
+            H_trans_b=H_trans_b,
+            batch_a=segment_batches[0]["batch_a"],
+            batch_b=segment_batches[0]["batch_b"],
+            cfg=config,
+            segment_batches=segment_batches,
+        )
+        stages["v3"] = _solution_summary("v3_turn_imu_preint_ba", sol_v3, screened)
+        stages["v3"]["reverted_to_v2"] = sol_v3.get("reverted_to_v2", False)
+        if not sol_v3.get("reverted_to_v2", False):
+            final_sol = sol_v3
+            selected_stage = "v3"
+
+    # Cross-segment L2I spread diagnostics
+    def _max_spread(res_list: list[dict[str, Any]]) -> tuple[float, float]:
+        mr, mt = 0.0, 0.0
+        for i in range(len(res_list)):
+            for j in range(i + 1, len(res_list)):
+                mr = max(
+                    mr,
+                    _rotation_error_deg(
+                        np.asarray(res_list[i]["rotation_LI_matrix"]),
+                        np.asarray(res_list[j]["rotation_LI_matrix"]),
+                    ),
+                )
+                mt = max(
+                    mt,
+                    float(
+                        np.linalg.norm(
+                            np.asarray(res_list[i]["translation_LI_m"])[:2]
+                            - np.asarray(res_list[j]["translation_LI_m"])[:2]
+                        )
+                    ),
+                )
+        return round(mr, 4), round(mt, 4)
+
+    a_rot_sp, a_txy_sp = _max_spread(res_a_list)
+    b_rot_sp, b_txy_sp = _max_spread(res_b_list)
+    cross_spread = {
+        "segment_count": len(active_specs),
+        "sensor_a_rot_spread_deg": a_rot_sp,
+        "sensor_a_trans_xy_spread_m": a_txy_sp,
+        "sensor_b_rot_spread_deg": b_rot_sp,
+        "sensor_b_trans_xy_spread_m": b_txy_sp,
+    }
+
+    # Evaluate pooled common-mode excitation across all segments
+    active_edges = edges_v2 if edges_v2 else edges_v1
+    pooled_batch = {
+        "lid_t": np.concatenate([sb["batch_a"]["lid_t"] for sb in segment_batches]),
+        "imu_t": np.concatenate([sb["batch_a"]["imu_t"] for sb in segment_batches]),
+        "imu_w": np.vstack([sb["batch_a"]["imu_w"] for sb in segment_batches]),
+        "imu_a": np.vstack([sb["batch_a"]["imu_a"] for sb in segment_batches]),
+    }
+    excitation_gate = evaluate_common_mode_excitation_gate(
+        pooled_batch, active_edges, config
+    )
+
+    def _clean_edge(e: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: (v.tolist() if isinstance(v, np.ndarray) else v)
+            for k, v in e.items()
+            if k != "info_matrix_6d"
+        }
+
+    (diag_dir / "window_screening.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "static_windows_accepted": len(all_static),
+                "static_candidates": all_static_log,
+                "gravity_windows_accepted": len(all_gravity),
+                "turn_windows_accepted": len(all_turns),
+                "turn_candidates": all_turn_log,
+            },
+            sort_keys=False,
+        )
+    )
+    (diag_dir / "l2l_edges.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "v1_gicp_edges": [_clean_edge(e) for e in edges_v1],
+                "v2_semantic_edges": (
+                    [_clean_edge(e) for e in edges_v2]
+                    if mode in {"v2", "v3", "all"}
+                    else []
+                ),
+                "v2_semantic_failures": semantic_failures,
+                "semantic_fallback_to_gicp": mode != "v1" and not edges_v2,
+            },
+            sort_keys=False,
+        )
+    )
+    window_influence = (
+        _evaluate_l2l_window_influence(
+            screened=screened,
+            l2l_edges=edges_v2,
+            solution=sol_v2,
+            H_rot_a=H_rot_a,
+            H_trans_a=H_trans_a,
+            H_rot_b=H_rot_b,
+            H_trans_b=H_trans_b,
+            cfg=config,
+            T_I_A_init=sol_v1["T_I_A"],
+            T_I_B_init=sol_v1["T_I_B"],
+        )
+        if selected_stage == "v2"
+        else {"status": "not_evaluated", "reason": "requires_selected_v2_graph"}
+    )
+    (diag_dir / "l2l_window_influence.yaml").write_text(
+        yaml.safe_dump(window_influence, sort_keys=False)
+    )
+
+    pa = ext_dir / extrinsics_filename(frame_imu, frame_a)
+    pb = ext_dir / extrinsics_filename(frame_imu, frame_b)
+    pab = ext_dir / extrinsics_filename(frame_a, frame_b)
+    exported_final = {
+        "imu_a": str(pa.resolve()),
+        "imu_b": str(pb.resolve()),
+        "a_b": str(pab.resolve()),
+    }
+    report = {
+        "schema_version": 1,
+        "module": "lidar2imu_joint_dual_calib",
+        "segmented": True,
+        "solver_mode": solver_mode,
+        "segment_count": len(active_specs),
+        "verdict": excitation_gate["verdict"],
+        "verdict_scope": "common_mode_excitation_only",
+        "requested_mode": mode,
+        "selected_stage": selected_stage,
+        "semantic_fallback_to_gicp": mode != "v1" and not edges_v2,
+        "frames": {"imu": frame_imu, "sensor_a": frame_a, "sensor_b": frame_b},
+        "extrinsic_files": exported_final,
+        "common_mode_excitation_gate": excitation_gate,
+        "cross_segment_spread": cross_spread,
+        "l2l_window_influence": window_influence,
+        "screening_summary": {
+            "static_windows": len(all_static),
+            "gravity_windows": len(all_gravity),
+            "turn_windows": len(all_turns),
+        },
+        "stages": stages,
+        "final": stages[selected_stage],
+    }
+    paradigm = _write_dual_paradigm(
+        output_dir=output_dir,
+        frame_imu=frame_imu,
+        frame_a=frame_a,
+        frame_b=frame_b,
+        final_sol=final_sol,
+        selected_stage=selected_stage,
+        excitation_gate=excitation_gate,
+        active_edges=active_edges,
+        screened=screened,
+        data_accounting=data_accounting,
+        segment_rows=segment_ledger_rows,
+        report=report,
+        cross_segment_spread=cross_spread,
+    )
+    report["paradigm_artifacts"] = paradigm
+    (output_dir / "joint_calibration_result.yaml").write_text(
+        yaml.safe_dump(report, sort_keys=False)
+    )
+    return report
+
+
+@dataclass(frozen=True)
+class MultiSegmentSpec:
+    segment_id: str
+    sensor_datasets: dict[str, Path]
+    sensor_run_dirs: dict[str, Path]
+    screening: dict[str, Any] | None = None
+
+
+def run_joint_multi_calibration_segmented(
+    *,
+    output_dir: Path,
+    sensor_names: list[str] | None = None,
+    segments: list[MultiSegmentSpec] | None = None,
+    sensors_raw: list[dict[str, Any]] | None = None,
+    input_type: str = "record",
+    imu_topic: str = "/apollo/sensor/gnss/imu",
+    executable: Path | None = None,
+    batch_executable: Path | None = None,
+    core_record_ingress: Path | None = None,
+    screening_cfg: SegmentScreeningConfig = SegmentScreeningConfig(),
+    config: JointCalibrationConfig = JointCalibrationConfig(),
+    mode: str = "v2",
+    solver_mode: str = "preint",
+    share_time_offset: bool = False,
+    eof_policy: str = "calibrate",
+    ahrs_imu_hz: int = 100,
+    ahrs_dt_mode: str = "continuous",
+    odom_ground_mode: str = "disabled",
+    ikd_rebuild: str = "sync",
+    cleanup_native_input: bool = True,
+    reuse_frontend_runs_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Unified segmented calibration for 1..N LiDARs sharing a single IMU.
+
+    - K == 1: executes windowed SE(3) preintegration (`solve_preint_multi_lidar_joint`)
+      over all eligible segments under the shared paradigm.
+    - K >= 2: runs Stage-2 odometry per sensor, extracts pairwise static/low-speed
+      L2L edges across overlapping pairs (v1 GICP / v2 semantic), and jointly solves
+      all K extrinsics in one unified `solve_preint_multi_lidar_joint` factor graph.
+    """
+    if solver_mode not in {"preint", "gril"}:
+        raise ValueError(f"Unsupported solver_mode: {solver_mode!r}")
+
+    output_dir = Path(output_dir)
+    diag_dir = output_dir / "diagnostics"
+    ext_dir = output_dir / "extrinsics"
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    ext_dir.mkdir(parents=True, exist_ok=True)
+
+    active_specs: list[MultiSegmentSpec] = []
+    segment_ledger_rows: list[dict[str, Any]] = []
+    data_accounting: dict[str, Any]
+    names: list[str]
+
+    if segments is not None:
+        if not segments:
+            raise ValueError("segments must not be empty")
+        active_specs = list(segments)
+        names = sensor_names or list(active_specs[0].sensor_datasets.keys())
+        data_accounting = {
+            "session_count": len(active_specs),
+            "segment_count": len(active_specs),
+            "eligible_segment_count": len(active_specs),
+            "rejected_segment_count": 0,
+            "coverage_ratio_all_segments": 1.0,
+            "dropped_scans_count": 0,
+            "dropped_reason_counts": {},
+            "dropped_scans": [],
+        }
+    else:
+        if not sensors_raw or executable is None:
+            raise ValueError(
+                "Raw segmented multi-LiDAR calibration requires sensors_raw and executable"
+            )
+        names = [str(s["label"]) for s in sensors_raw]
+        multi_ledger = prepare_multi_segmented_inputs(
+            sensors=sensors_raw,
+            input_type=input_type,
+            imu_topic=imu_topic,
+            output_dir=output_dir / "multi_segments",
+            core_record_ingress=core_record_ingress,
+            config=screening_cfg,
+        )
+        data_accounting = dict(multi_ledger["data_accounting"])
+        cfg_by_name = {str(s["label"]): Path(s["gril_config"]) for s in sensors_raw}
+        for seg in multi_ledger["segments"]:
+            seg_id = seg["segment_id"]
+            scr = seg["screening"]
+            ds_map = {k: Path(v) for k, v in seg["sensor_manifests"].items()}
+            if not scr["eligible"]:
+                segment_ledger_rows.append(
+                    {
+                        "segment_id": seg_id,
+                        "role": "train",
+                        "source": seg["source_label"],
+                        "raw_scans": scr["scan_count"],
+                        "retained_scans": scr["scan_count"],
+                        "dropped_scans": 0,
+                        "duration_s": scr["duration_s"],
+                        "left_turn_yaw_deg": scr["left_turn_yaw_deg"],
+                        "right_turn_yaw_deg": scr["right_turn_yaw_deg"],
+                        "max_abs_wz_rad_s": scr["max_abs_wz_rad_s"],
+                        "acc_xy_std_m_s2": scr["acc_xy_std_m_s2"],
+                        "imu_disp_minus_meas_med_ms": scr.get(
+                            "imu_disp_minus_meas_med_ms", 0.0
+                        ),
+                        "imu_disp_minus_meas_span_ms": scr.get(
+                            "imu_disp_minus_meas_span_ms", 0.0
+                        ),
+                        "eligible": False,
+                        "skip_reasons": ";".join(scr["skip_reasons"]),
+                        "included_in_joint": False,
+                        "gril_status": "skipped_screening",
+                    }
+                )
+                continue
+            run_map: dict[str, Path] = {}
+            ok_all = True
+            fail_reasons: list[str] = []
+            for lbl in names:
+                ds_p = ds_map[lbl]
+                r_dir = ds_p.parent.parent / "gril_run"
+                reused = None
+                if reuse_frontend_runs_dir is not None:
+                    cand = (
+                        Path(reuse_frontend_runs_dir)
+                        / "multi_segments"
+                        / "segments"
+                        / seg_id
+                        / lbl
+                        / "gril_run"
+                    )
+                    if (cand / "GRIL_batch_trace_v1.txt").is_file():
+                        reused = cand
+                if reused is not None:
+                    run_map[lbl] = reused
+                    continue
+                try:
+                    run_full_native(
+                        NativeFullRunConfig(
+                            dataset=ds_p,
+                            gril_config=cfg_by_name[lbl],
+                            executable=executable,
+                            output_dir=r_dir,
+                            batch_executable=batch_executable,
+                            ikd_rebuild=ikd_rebuild,
+                            odom_ground_mode=odom_ground_mode,
+                            ahrs_imu_hz=ahrs_imu_hz,
+                            ahrs_dt_mode=ahrs_dt_mode,
+                            eof_policy=eof_policy,
+                            cleanup_native_input=cleanup_native_input,
+                        )
+                    )
+                    run_map[lbl] = r_dir
+                except subprocess.CalledProcessError:
+                    ok_all = False
+                    fail_reasons.append(f"{lbl}_gril_failed")
+            if not ok_all:
+                segment_ledger_rows.append(
+                    {
+                        "segment_id": seg_id,
+                        "role": "train",
+                        "source": seg["source_label"],
+                        "raw_scans": scr["scan_count"],
+                        "retained_scans": scr["scan_count"],
+                        "dropped_scans": 0,
+                        "duration_s": scr["duration_s"],
+                        "left_turn_yaw_deg": scr["left_turn_yaw_deg"],
+                        "right_turn_yaw_deg": scr["right_turn_yaw_deg"],
+                        "max_abs_wz_rad_s": scr["max_abs_wz_rad_s"],
+                        "acc_xy_std_m_s2": scr["acc_xy_std_m_s2"],
+                        "imu_disp_minus_meas_med_ms": scr.get(
+                            "imu_disp_minus_meas_med_ms", 0.0
+                        ),
+                        "imu_disp_minus_meas_span_ms": scr.get(
+                            "imu_disp_minus_meas_span_ms", 0.0
+                        ),
+                        "eligible": True,
+                        "skip_reasons": ";".join(fail_reasons),
+                        "included_in_joint": False,
+                        "gril_status": "failed_frontend",
+                    }
+                )
+                continue
+            active_specs.append(
+                MultiSegmentSpec(
+                    segment_id=seg_id,
+                    sensor_datasets=ds_map,
+                    sensor_run_dirs=run_map,
+                    screening=scr,
+                )
+            )
+
+    if not active_specs:
+        raise RuntimeError("No eligible completed multi-LiDAR segments available")
+
+    traces_by_sensor: dict[str, list[Path]] = {lbl: [] for lbl in names}
+    single_res_by_sensor: dict[str, list[dict[str, Any]]] = {lbl: [] for lbl in names}
+    all_l2l_edges: list[dict[str, Any]] = []
+    frame_imu = "imu"
+    frames_by_sensor: dict[str, str] = {}
+    batches_ref: list[dict[str, Any]] = []
+
+    pre_seg_cfg = PreintCalibConfig(share_time_offset=True)
+    for seg_idx, spec in enumerate(active_specs):
+        acc_map = {
+            lbl: FastCanonicalScanAccess(spec.sensor_datasets[lbl]) for lbl in names
+        }
+        batch_map = {
+            lbl: parse_batch_trace_arrays(
+                spec.sensor_run_dirs[lbl] / "GRIL_batch_trace_v1.txt"
+            )
+            for lbl in names
+        }
+        if seg_idx == 0:
+            frame_imu = acc_map[names[0]].imu_frame
+            raw_frames = [acc_map[lbl].lidar_frame for lbl in names]
+            unique_names = len(set(raw_frames)) == len(raw_frames)
+            for lbl in names:
+                frames_by_sensor[lbl] = (
+                    acc_map[lbl].lidar_frame if unique_names else lbl
+                )
+
+        seg_res_map: dict[str, dict[str, Any]] = {}
+        for lbl in names:
+            tr_p = spec.sensor_run_dirs[lbl] / "GRIL_batch_trace_v1.txt"
+            traces_by_sensor[lbl].append(tr_p)
+            if solver_mode == "preint":
+                r_s = solve_preint_multi_segment([tr_p], pre_seg_cfg)["result"]
+            else:
+                r_s = parse_detailed_gril_result(
+                    spec.sensor_run_dirs[lbl] / "GRIL_Calib_result.txt"
+                )
+            seg_res_map[lbl] = r_s
+            single_res_by_sensor[lbl].append(r_s)
+
+        if len(names) >= 2:
+            for ia_i in range(len(names)):
+                for ib_i in range(ia_i + 1, len(names)):
+                    la, lb = names[ia_i], names[ib_i]
+                    scr_pair = screen_joint_calibration_windows(
+                        acc_map[la],
+                        acc_map[lb],
+                        seg_res_map[la],
+                        seg_res_map[lb],
+                        batch_map[la],
+                        batch_map[lb],
+                        config,
+                        include_turn_windows=False,
+                    )
+                    if not scr_pair["static_windows"]:
+                        continue
+                    edges_p_gicp = _evaluate_l2l_edges_gicp(scr_pair)
+                    edges_p_active = edges_p_gicp
+                    if mode in {"v2", "v3", "all"} and edges_p_gicp:
+                        edges_p_sem = _evaluate_l2l_edges_semantic(
+                            scr_pair, scr_pair["T_AB_init"], config
+                        )
+                        if edges_p_sem:
+                            edges_p_active = edges_p_sem
+                    for e in edges_p_active:
+                        all_l2l_edges.append(
+                            {
+                                **e,
+                                "segment_id": spec.segment_id,
+                                "sensor_a": la,
+                                "sensor_b": lb,
+                            }
+                        )
+
+        ref_lbl = names[0]
+        b_ref = batch_map[ref_lbl]
+        batches_ref.append(b_ref)
+        exc_seg = evaluate_common_mode_excitation_gate(b_ref, [], config)
+        n_ref = int(len(acc_map[ref_lbl].scan_timestamps_ns))
+        scr_meta = spec.screening or {}
+        r_ref = seg_res_map[ref_lbl]
+        segment_ledger_rows.append(
+            {
+                "segment_id": spec.segment_id,
+                "role": "train",
+                "source": "+".join(names),
+                "raw_scans": scr_meta.get("scan_count", n_ref),
+                "retained_scans": n_ref,
+                "dropped_scans": 0,
+                "duration_s": scr_meta.get(
+                    "duration_s",
+                    round(
+                        float(
+                            acc_map[ref_lbl].scan_t_s[-1]
+                            - acc_map[ref_lbl].scan_t_s[0]
+                        ),
+                        3,
+                    )
+                    if n_ref > 1
+                    else 0.0,
+                ),
+                "left_turn_yaw_deg": exc_seg["metrics"].get("left_turn_deg", 0.0),
+                "right_turn_yaw_deg": exc_seg["metrics"].get("right_turn_deg", 0.0),
+                "max_abs_wz_rad_s": exc_seg["metrics"].get("max_abs_wz_rad_s", 0.0),
+                "acc_xy_std_m_s2": exc_seg["metrics"].get("p95_planar_acc_m_s2", 0.0),
+                "imu_disp_minus_meas_med_ms": scr_meta.get(
+                    "imu_disp_minus_meas_med_ms", 0.0
+                ),
+                "imu_disp_minus_meas_span_ms": scr_meta.get(
+                    "imu_disp_minus_meas_span_ms", 0.0
+                ),
+                "eligible": True,
+                "skip_reasons": "",
+                "included_in_joint": True,
+                "gril_status": "completed",
+                "single_rotation_xyz_deg": r_ref["rotation_xyz_deg"],
+                "single_translation_LI_m": r_ref["translation_LI_m"],
+                "single_time_offset_s": r_ref["time_offset_s"],
+            }
+        )
+
+    joint_report = solve_preint_multi_lidar_joint(
+        traces_by_sensor,
+        l2l_edges=all_l2l_edges,
+        z_cm_prior_m=config.z_cm_prior_m,
+        z_cm_prior_sigma_m=config.z_cm_prior_sigma_m,
+        cfg=PreintCalibConfig(share_time_offset=share_time_offset),
+    )
+
+    spread_by_sensor: dict[str, dict[str, float]] = {}
+    max_rot_spread = 0.0
+    max_txy_spread = 0.0
+    max_tau_spread = 0.0
+    for lbl in names:
+        r_list = single_res_by_sensor[lbl]
+        mr, mt, mtau = 0.0, 0.0, 0.0
+        for i in range(len(r_list)):
+            for j in range(i + 1, len(r_list)):
+                mr = max(
+                    mr,
+                    _rotation_error_deg(
+                        np.asarray(r_list[i]["rotation_LI_matrix"]),
+                        np.asarray(r_list[j]["rotation_LI_matrix"]),
+                    ),
+                )
+                mt = max(
+                    mt,
+                    float(
+                        np.linalg.norm(
+                            np.asarray(r_list[i]["translation_LI_m"])[:2]
+                            - np.asarray(r_list[j]["translation_LI_m"])[:2]
+                        )
+                    ),
+                )
+                mtau = max(
+                    mtau,
+                    abs(
+                        float(r_list[i]["time_offset_s"])
+                        - float(r_list[j]["time_offset_s"])
+                    ),
+                )
+        spread_by_sensor[lbl] = {
+            "rot_spread_deg": round(mr, 4),
+            "trans_xy_spread_m": round(mt, 4),
+            "time_spread_s": round(mtau, 6),
+        }
+        max_rot_spread = max(max_rot_spread, mr)
+        max_txy_spread = max(max_txy_spread, mt)
+        max_tau_spread = max(max_tau_spread, mtau)
+
+    pooled_batch = {
+        "lid_t": np.concatenate([b["lid_t"] for b in batches_ref]),
+        "imu_t": np.concatenate([b["imu_t"] for b in batches_ref]),
+        "imu_w": np.vstack([b["imu_w"] for b in batches_ref]),
+        "imu_a": np.vstack([b["imu_a"] for b in batches_ref]),
+    }
+    excitation_gate = evaluate_common_mode_excitation_gate(
+        pooled_batch, all_l2l_edges, config
+    )
+
+    extrinsics_list = []
+    for lbl in names:
+        s_out = joint_report["sensors"][lbl]
+        extrinsics_list.append(
+            {
+                "parent_frame": frame_imu,
+                "child_frame": frames_by_sensor[lbl],
+                "matrix": np.asarray(s_out["T_I_L"], dtype=np.float64),
+                "metadata": {
+                    "sensor_label": lbl,
+                    "time_offset_s": float(s_out["time_offset_s"]),
+                    "solver": "windowed_se3_preintegration",
+                },
+            }
+        )
+
+    cross_spatial_ok = len(active_specs) < 2 or (
+        max_rot_spread <= 2.5 and max_txy_spread <= 0.35
+    )
+    cross_time_ok = len(active_specs) < 2 or max_tau_spread <= 0.015
+    gates = [
+        {
+            "name": "data_coverage_and_retention",
+            "status": (
+                "pass"
+                if data_accounting.get("coverage_ratio_all_segments", 1.0) >= 0.90
+                else "warning"
+            ),
+            "severity": "required",
+            "evidence": (
+                f"sensors={len(names)}, segments={len(active_specs)}, "
+                f"coverage={data_accounting.get('coverage_ratio_all_segments', 1.0):.4f}, "
+                f"dropped={data_accounting.get('dropped_scans_count', 0)}"
+            ),
+            "action": "Inspect diagnostics/segment_ledger.csv and dropped_scans.csv.",
+        },
+        {
+            "name": "l2l_coupling_health",
+            "status": (
+                "pass"
+                if (len(names) == 1 or len(all_l2l_edges) >= 1)
+                else "fail"
+            ),
+            "severity": "required",
+            "evidence": (
+                "single_lidar_mode"
+                if len(names) == 1
+                else f"l2l_edges={len(all_l2l_edges)}"
+            ),
+            "action": "Collect static or low-speed shared-FoV windows across sensors.",
+        },
+        {
+            "name": "common_mode_excitation",
+            "status": "pass" if excitation_gate["verdict"] == "accepted" else "warning",
+            "severity": "required",
+            "evidence": f"verdict={excitation_gate['verdict']}, reasons={excitation_gate.get('reasons', [])}",
+            "action": "Ensure bidirectional turns and planar acceleration across segments.",
+        },
+        {
+            "name": "cross_segment_consistency",
+            "status": (
+                "fail"
+                if (len(active_specs) >= 2 and not cross_spatial_ok)
+                else (
+                    "warning"
+                    if (
+                        len(active_specs) < 2
+                        or (not share_time_offset and not cross_time_ok)
+                    )
+                    else "pass"
+                )
+            ),
+            "severity": "required",
+            "evidence": (
+                f"ΔR={max_rot_spread:.2f}°, Δt_xy={max_txy_spread:.2f}m, "
+                f"Δτ={max_tau_spread*1000:.1f}ms"
+            ),
+            "action": "Inspect per-segment spread and imu_disp_minus_meas clock drift.",
+        },
+    ]
+
+    coarse_metrics = {
+        "solver_mode": solver_mode,
+        "sensor_count": len(names),
+        "segment_count": len(active_specs),
+        "l2l_edges": len(all_l2l_edges),
+        "coverage_ratio_all_segments": data_accounting.get(
+            "coverage_ratio_all_segments", 1.0
+        ),
+        "cross_segment_rotation_spread_deg": round(max_rot_spread, 4),
+        "cross_segment_translation_xy_spread_m": round(max_txy_spread, 4),
+        "cross_segment_time_spread_s": round(max_tau_spread, 6),
+        "statuses": {g["name"]: g["status"] for g in gates},
+    }
+    fine_metrics = {
+        "sensors": {
+            lbl: {
+                "rotation_xyz_deg": joint_report["sensors"][lbl]["rotation_xyz_deg"],
+                "translation_LI_m": joint_report["sensors"][lbl]["translation_LI_m"],
+                "time_offset_s": joint_report["sensors"][lbl]["time_offset_s"],
+            }
+            for lbl in names
+        },
+        "spread_by_sensor": spread_by_sensor,
+        "common_mode_excitation_metrics": excitation_gate.get("metrics", {}),
+    }
+    analysis_details = {
+        "joint_solve": joint_report,
+        "data_accounting": data_accounting,
+        "l2l_edges_count": len(all_l2l_edges),
+    }
+    paradigm = write_lidar2imu_paradigm_outputs(
+        output_dir=output_dir,
+        module_name="lidar2imu_joint_multi_calib",
+        representation=f"unified_se3_preint_{len(names)}lidar_segmented",
+        frames={"imu": frame_imu, **frames_by_sensor},
+        extrinsics_list=extrinsics_list,
+        data_accounting=data_accounting,
+        segment_rows=segment_ledger_rows,
+        gates=gates,
+        coarse_metrics=coarse_metrics,
+        fine_metrics=fine_metrics,
+        pass_recommendation="verify_with_independent_holdout_diagnostics",
+        review_recommendation="inspect_segment_ledger_and_excitation_before_use",
+        fail_recommendation="reject_extrinsics_and_fix_diagnosed_issues",
+        analysis_details=analysis_details,
+    )
+    if data_accounting.get("dropped_scans"):
+        write_table_csv(
+            output_dir / "diagnostics" / "dropped_scans.csv",
+            data_accounting["dropped_scans"],
+        )
+    report = {
+        "schema_version": 1,
+        "module": "lidar2imu_joint_multi_calib",
+        "segmented": True,
+        "solver_mode": solver_mode,
+        "sensor_count": len(names),
+        "sensor_names": names,
+        "segment_count": len(active_specs),
+        "frames": {"imu": frame_imu, **frames_by_sensor},
+        "sensors": joint_report["sensors"],
+        "observability": joint_report["observability"],
+        "spread_by_sensor": spread_by_sensor,
+        "paradigm_artifacts": paradigm,
+    }
+    (output_dir / "joint_calibration_result.yaml").write_text(
+        yaml.safe_dump(report, sort_keys=False)
+    )
+    return report
+

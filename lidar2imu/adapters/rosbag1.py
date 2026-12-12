@@ -95,7 +95,7 @@ class Rosbag1Adapter:
     def __init__(self, config: AdapterConfig):
         self.config = config
 
-    def read(self) -> CanonicalDataset:
+    def read(self, *, validate: bool = True) -> CanonicalDataset:
         self.config.validate()
         typestore = get_typestore(Stores.ROS1_NOETIC)
         imu_samples: list[tuple[int, np.ndarray, np.ndarray]] = []
@@ -241,5 +241,6 @@ class Rosbag1Adapter:
                 },
             },
         )
-        dataset.validate()
+        if validate:
+            dataset.validate()
         return dataset

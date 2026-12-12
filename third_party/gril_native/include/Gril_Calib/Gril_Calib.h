@@ -443,6 +443,15 @@ public:
   void IMU_buffer_clear() { IMU_state_group_ALL.clear(); }
   std::deque<CalibState> get_IMU_state() { return IMU_state_group; }
   std::deque<CalibState> get_Lidar_state() { return Lidar_state_group; }
+  const std::deque<QD> &get_Lidar_wrt_ground() const {
+    return Lidar_wrt_ground_group;
+  }
+  const std::deque<QD> &get_IMU_wrt_ground() const {
+    return IMU_wrt_ground_group;
+  }
+  const std::deque<double> &get_distance_Lidar_wrt_ground() const {
+    return distance_Lidar_wrt_ground_group;
+  }
 
   double data_accum_length = 300.0;
   double x_accumulate = 0.0;

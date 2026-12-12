@@ -187,6 +187,9 @@ if(Ceres_FOUND)
 
   add_executable(gril_native_batch src/gril_batch.cpp)
   target_link_libraries(gril_native_batch PRIVATE GRIL::native)
+
+  add_executable(gril_native_multi_batch src/gril_multi_batch.cpp)
+  target_link_libraries(gril_native_multi_batch PRIVATE GRIL::native)
 endif()
 
 add_executable(gril_native_preprocess_trace src/gril_preprocess_trace.cpp)
@@ -295,6 +298,14 @@ if(BUILD_TESTING)
         COMMAND gril_native_full_test ${mode}
       )
     endforeach()
+    add_executable(gril_native_multi_batch_test tests/multi_batch_test.cpp)
+    target_link_libraries(gril_native_multi_batch_test PRIVATE GRIL::native)
+    add_test(
+      NAME gril_native_multi_batch_equiv_and_joint
+      COMMAND gril_native_multi_batch_test
+              $<TARGET_FILE:gril_native_batch>
+              $<TARGET_FILE:gril_native_multi_batch>
+    )
   endif()
   add_executable(
     gril_native_velodyne_test tests/velodyne_preprocess_test.cpp

@@ -395,6 +395,52 @@ plus explicit `z_cm_observable: false` planar nullspace reporting). Pass
 - **`v3` (experimental, LOTO-guarded)**: Turn-window `100 Hz` IMU-preintegrated
   cross-time multi-LiDAR plane BA with LOTO rollback protection.
 
+To calibrate across multiple captures or gap-split segments under the unified
+5-pillar visual paradigm (including explicit dropped-scan ledgers and
+`imu(dispatch - measurement)` clock drift audit), pass `--segment` or
+`--input-a` / `--input-b` to `calibrate-dual-joint`.
+
+### Unified segmented single-LiDAR calibration (`prepare-segments` & `calibrate-segmented`)
+
+For multi-capture or gap/anomaly-affected single-LiDAR sessions, run
+`prepare-segments` to split around non-monotonic point timestamps, gaps, and
+IMU brackets without losing the remainder of a recording:
+
+```bash
+lidar2imu prepare-segments \
+  --input /path/to/capture_01.record.00000 \
+  --input /path/to/capture_02.record.00000 \
+  --output-dir outputs/gril/segmented_audit
+```
+
+Then run `calibrate-segmented` on training and holdout captures, choosing either
+the GRIL batch backend (`--solver-mode gril`, default) or the windowed SE(3)
+IMU preintegration backend (`--solver-mode preint`, avoiding 2nd-derivative
+acceleration jitter and Patchwork++ ground bias; pass `--per-segment-time-offset`
+when captures exhibit inter-session IMU clock drift):
+
+```bash
+lidar2imu calibrate-segmented \
+  --input outputs/gril/segmented_audit/segments/seg_00/dataset/dataset.yaml \
+  --input outputs/gril/segmented_audit/segments/seg_01/dataset/dataset.yaml \
+  --holdout-input outputs/gril/segmented_audit/segments/holdout_00/dataset/dataset.yaml \
+  --input-type canonical \
+  --config path/to/config.yaml \
+  --executable third_party/gril_native/build/gril_native_full_frontend \
+  --solver-mode preint --per-segment-time-offset \
+  --output-dir outputs/gril/segmented_preint
+```
+
+Both single-LiDAR (`calibrate-segmented`), dual-LiDAR (`calibrate-dual-joint`),
+and general `1..N` multi-LiDAR (`calibrate-multi-joint`) share the unified
+windowed SE(3) preintegration solver (`--solver-mode preint`, default for
+segmented calibration, with `--solver-mode gril` retained for baseline
+comparison), anomaly-aware segmentation, and `common/evaluation.py` review layout
+(`calibrated_tf.yaml`, `metrics.yaml`, `customer_summary.yaml`,
+`diagnostics/acceptance_report.yaml`, `diagnostics/segment_ledger.csv`,
+`diagnostics/analysis_details.yaml`, `diagnostics/fig1..fig3.png`, and
+`diagnostics/pointclouds/*.pcd`).
+
 ## 5. Review outputs
 
 ```text

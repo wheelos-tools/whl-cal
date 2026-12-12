@@ -25,3 +25,11 @@ and may not exist in a clean checkout.
 - [2026-11-24 Zhongce baseline A and data-expansion plan](lidar2lidar/2026-11-24_zhongce_baseline.md):
   refreshed three-static-window joint v2 research baseline, measured failure
   modes, structural counterexamples, and pending A/B/C data experiments.
+
+## Current L2I experiment handoff
+
+- [2026-12-12 Hongqi global diagnosis and SE(3) preintegration upgrade](lidar2imu/2026-12-12_hongqi_global_diagnosis_and_se3_preint.md):
+  full 5-capture audit (`99.90%` scan recovery), `imu(dispatch - meas)`
+  non-stationary `16–68.5 ms` clock drift proof, `Patchwork++` hood-contamination
+  root cause, S-turn vs fast-loop comparison, and `SE(3)` preintegration
+  benchmark (`0.53° / 0.058 m` spread).

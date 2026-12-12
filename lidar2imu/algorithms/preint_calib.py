@@ -1,0 +1,892 @@
+"""Windowed SE(3) IMU preintegration solver for single- and multi-segment L2I.
+
+Implements P2/P3 of `.agents/notes/lidar2imu/segment_calibration_plan.md`:
+- Eliminates GRIL's noisy 2nd-order velocity differentiation (`dv_L/dt`) and
+  vulnerable Patchwork++ ground constraints in favor of direct 3-point SE(3)
+  position double-integration residuals coupled with 3D gyroscope alignment.
+- Shares spatial extrinsics `(R_LI, t_LI)` across segments while retaining
+  per-segment nuisance states `(tau_s, b_g,s, b_a,s, g_W,s)` and exact
+  Schur-complement observability over the 6-DoF extrinsic Hessian.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy.optimize import least_squares
+from scipy.spatial.transform import Rotation as Rot
+
+from lidar2imu.evaluation.quality_gates import (
+    _interp_vec3,
+    _project_so3,
+    _zero_phase_smooth,
+    parse_batch_trace_arrays,
+)
+from lidar2lidar.lie import se3_log6
+
+
+@dataclass(frozen=True)
+class PreintCalibConfig:
+    window_half_s: float = 1.5
+    stride_s: float = 0.5
+    share_time_offset: bool = False
+    max_time_offset_s: float = 0.20
+    max_acc_bias_m_s2: float = 0.12
+    max_gyro_bias_rad_s: float = 0.05
+    gyro_sigma_rad_s: float = 0.025
+    pos_vel_sigma_m_s: float = 0.04
+    gravity_norm_ref: float = 9.80665
+    gravity_norm_sigma: float = 0.05
+    max_nfev: int = 120
+
+
+def _prepare_segment(trace_path: Path, cfg: PreintCalibConfig) -> dict[str, Any]:
+    bt = parse_batch_trace_arrays(trace_path)
+    t_l = bt["lid_t"]
+    R_wl = bt["lid_R"]
+    p_l = bt["lid_p"]
+    w_l = _zero_phase_smooth(bt["lid_w"], window=5)
+    t_i = bt["imu_t"]
+    w_i = _zero_phase_smooth(bt["imu_w"], window=11)
+    a_i = bt["imu_a"]
+
+    margin = min(0.22, cfg.max_time_offset_s + 0.02)
+    valid = (t_l >= t_i[0] + margin) & (t_l <= t_i[-1] - margin)
+    if int(np.sum(valid)) < 30:
+        valid = (t_l >= t_i[0] + 0.02) & (t_l <= t_i[-1] - 0.02)
+    t_lv = t_l[valid]
+    p_lv = p_l[valid]
+    R_lv = R_wl[valid]
+    w_lv = w_l[valid]
+    if len(t_lv) < 20:
+        raise ValueError(f"Insufficient valid overlapping states in {trace_path}")
+
+    dt_s = np.diff(t_lv)
+    dt_med = float(np.median(dt_s))
+    step = max(4, int(round(cfg.window_half_s / max(1e-4, dt_med))))
+    if 2 * step >= len(t_lv):
+        step = max(2, (len(t_lv) - 1) // 3)
+    stride = max(1, int(round(cfg.stride_s / max(1e-4, dt_med))))
+    idx0 = np.arange(0, len(t_lv) - 2 * step, stride)
+    if len(idx0) == 0:
+        idx0 = np.array([0], dtype=np.int64)
+    idx1 = idx0 + step
+    idx2 = idx0 + 2 * step
+    dt01 = t_lv[idx1] - t_lv[idx0]
+    dt12 = t_lv[idx2] - t_lv[idx1]
+
+    # Estimate initial segment gravity direction in world frame W_s (~ -g_ref * Z)
+    g_w0 = np.array([0.0, 0.0, -cfg.gravity_norm_ref], dtype=np.float64)
+    return {
+        "trace": str(Path(trace_path).resolve()),
+        "t_lv": t_lv,
+        "p_lv": p_lv,
+        "R_lv": R_lv,
+        "w_lv": w_lv,
+        "dt_s": dt_s,
+        "idx0": idx0,
+        "idx1": idx1,
+        "idx2": idx2,
+        "dt01": dt01,
+        "dt12": dt12,
+        "dt02": dt01 + dt12,
+        "t_i": t_i,
+        "w_i": w_i,
+        "a_i": a_i,
+        "g_w0": g_w0,
+    }
+
+
+def _svd_procrustes_rotation(w_l: np.ndarray, w_i: np.ndarray) -> np.ndarray:
+    """Solve R_LI minimizing ||R_LI w_l - w_i||_F."""
+    H = w_i.T @ w_l
+    U, _, Vt = np.linalg.svd(H)
+    d = 1.0 if np.linalg.det(U @ Vt) >= 0.0 else -1.0
+    return _project_so3(U @ np.diag([1.0, 1.0, d]) @ Vt)
+
+
+def _init_rotation_and_lags(
+    segs: list[dict[str, Any]],
+    cfg: PreintCalibConfig,
+) -> tuple[np.ndarray, list[float]]:
+    taus_grid = np.linspace(
+        -min(0.15, cfg.max_time_offset_s),
+        min(0.15, cfg.max_time_offset_s),
+        61,
+    )
+    tau_inits: list[float] = []
+    R_cands: list[np.ndarray] = []
+    for s in segs:
+        t_lv, w_lv, t_i, w_i = s["t_lv"], s["w_lv"], s["t_i"], s["w_i"]
+        best_tau, best_err, best_R = 0.0, 1e9, np.eye(3)
+        for tau in taus_grid:
+            wq = _interp_vec3(t_i, w_i, t_lv + tau, require_within_bounds=False)
+            m = np.linalg.norm(wq, axis=1) > 0.04
+            if int(np.sum(m)) < 10:
+                m = np.ones(len(t_lv), dtype=bool)
+            R_try = _svd_procrustes_rotation(w_lv[m], wq[m])
+            err = float(np.mean(np.sum((w_lv[m] @ R_try.T - wq[m]) ** 2, axis=1)))
+            if err < best_err:
+                best_err, best_tau, best_R = err, float(tau), R_try
+        tau_inits.append(best_tau)
+        R_cands.append(best_R)
+
+    # Generate candidate R_LI seeds: Procrustes consensus + 8 yaw offsets
+    # around R_svd so planar driving (where pure gyro locks roll/pitch but leaves
+    # yaw unobservable) converges globally for any mounting angle (0, +-45, +-90, +-135, 180).
+    rvecs = np.array([Rot.from_matrix(R).as_rotvec() for R in R_cands])
+    R_svd = Rot.from_rotvec(np.median(rvecs, axis=0)).as_matrix()
+    candidates = [R_svd] + [
+        Rot.from_euler("z", yaw, degrees=True).as_matrix() @ R_svd
+        for yaw in (45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0)
+    ]
+
+    # Pick lowest-cost seed via quick translational+rotational check
+    best_R0, best_cost = R_svd, 1e18
+    for R_cand in candidates:
+        res_c = _run_least_squares(
+            segs, R_cand, tau_inits, cfg, max_nfev=20, compute_obs=False
+        )
+        if res_c["cost_final"] < best_cost:
+            best_cost = res_c["cost_final"]
+            best_R0 = res_c["R_LI"]
+    return best_R0, tau_inits
+
+
+def _build_eval_fn(
+    segs: list[dict[str, Any]],
+    R0: np.ndarray,
+    cfg: PreintCalibConfig,
+):
+    n_seg = len(segs)
+    n_tau = 1 if cfg.share_time_offset else n_seg
+    seg_param_start = 6 + n_tau  # followed by 9 per seg: bg(3), ba(3), g_W(3)
+
+    def eval_vec(
+        x: np.ndarray, return_details: bool = False
+    ) -> np.ndarray | dict[str, Any]:
+        R_li = Rot.from_rotvec(x[0:3]).as_matrix() @ R0
+        p_il = x[3:6]
+        res_kin: list[np.ndarray] = []
+        res_prior: list[np.ndarray] = []
+        seg_details: list[dict[str, Any]] = []
+
+        for k, s in enumerate(segs):
+            tau = float(x[6] if cfg.share_time_offset else x[6 + k])
+            off = seg_param_start + k * 9
+            bg = x[off : off + 3]
+            ba = x[off + 3 : off + 6]
+            g_w = x[off + 6 : off + 9]
+
+            t_lv = s["t_lv"]
+            w_iq = _interp_vec3(
+                s["t_i"], s["w_i"], t_lv + tau, require_within_bounds=False
+            )
+            a_iq = _interp_vec3(
+                s["t_i"], s["a_i"], t_lv + tau, require_within_bounds=False
+            )
+
+            e_gyro = s["w_lv"] @ R_li.T - w_iq + bg
+            r_gyro = (e_gyro / cfg.gyro_sigma_rad_s).reshape(-1)
+
+            f_w = np.einsum("nij,nj->ni", s["R_lv"], (a_iq - ba) @ R_li)
+            dt_s = s["dt_s"]
+            V = np.zeros_like(f_w)
+            V[1:] = np.cumsum(0.5 * (f_w[:-1] + f_w[1:]) * dt_s[:, None], axis=0)
+            S = np.zeros_like(f_w)
+            S[1:] = np.cumsum(0.5 * (V[:-1] + V[1:]) * dt_s[:, None], axis=0)
+
+            i0, i1, i2 = s["idx0"], s["idx1"], s["idx2"]
+            dt01, dt12, dt02 = s["dt01"], s["dt12"], s["dt02"]
+            pI0 = s["p_lv"][i0] + np.einsum("nij,j->ni", s["R_lv"][i0], p_il)
+            pI1 = s["p_lv"][i1] + np.einsum("nij,j->ni", s["R_lv"][i1], p_il)
+            pI2 = s["p_lv"][i2] + np.einsum("nij,j->ni", s["R_lv"][i2], p_il)
+            J1 = (S[i1] - S[i0]) - V[i0] * dt01[:, None]
+            J2 = (S[i2] - S[i0]) - V[i0] * dt02[:, None]
+            lhs = (pI2 - pI0) / dt02[:, None] - (pI1 - pI0) / dt01[:, None]
+            rhs = 0.5 * dt12[:, None] * g_w[None, :] + (
+                J2 / dt02[:, None] - J1 / dt01[:, None]
+            )
+            e_pos = lhs - rhs
+            r_pos = (e_pos / cfg.pos_vel_sigma_m_s).reshape(-1)
+
+            r_g = np.array(
+                [(np.linalg.norm(g_w) - cfg.gravity_norm_ref) / cfg.gravity_norm_sigma]
+            )
+            res_kin.extend([r_gyro, r_pos])
+            res_prior.append(r_g)
+
+            if return_details:
+                ba_lid = R_li.T @ ba
+                axes = ("x", "y", "z")
+                sat_a = [
+                    ax
+                    for ax, val in zip(axes, ba)
+                    if abs(float(val)) >= cfg.max_acc_bias_m_s2 - 1e-4
+                ]
+                sat_g = [
+                    ax
+                    for ax, val in zip(axes, bg)
+                    if abs(float(val)) >= cfg.max_gyro_bias_rad_s - 1e-4
+                ]
+                seg_details.append(
+                    {
+                        "index": k,
+                        "trace": s["trace"],
+                        "states": int(len(t_lv)),
+                        "effective_time_offset_s": float(tau),
+                        "pos_vel_rms_m_s": float(np.sqrt(np.mean(e_pos**2))),
+                        "gyro_rms_rad_s": float(np.sqrt(np.mean(e_gyro**2))),
+                        "gyro_bias_imu_rad_s": [float(v) for v in bg],
+                        "acc_bias_imu_m_s2": [float(v) for v in ba],
+                        "acc_bias_lidar_m_s2": [float(v) for v in ba_lid],
+                        "acc_bias_saturated_axes": sat_a,
+                        "gyro_bias_saturated_axes": sat_g,
+                        "gravity_world_m_s2": [float(v) for v in g_w],
+                    }
+                )
+
+        vec = np.concatenate(res_kin + res_prior)
+        if return_details:
+            t_li = -(R_li @ p_il)
+            return {
+                "R_LI": R_li,
+                "t_LI": t_li,
+                "p_IL": p_il,
+                "segments": seg_details,
+                "residual_vec": vec,
+                "kinematic_dim": sum(len(v) for v in res_kin),
+            }
+        return vec
+
+    return eval_vec, seg_param_start
+
+
+def _run_least_squares(
+    segs: list[dict[str, Any]],
+    R0: np.ndarray,
+    tau_inits: list[float],
+    cfg: PreintCalibConfig,
+    *,
+    max_nfev: int | None = None,
+    compute_obs: bool = True,
+) -> dict[str, Any]:
+    n_seg = len(segs)
+    eval_vec, seg_param_start = _build_eval_fn(segs, R0, cfg)
+
+    x0 = np.zeros(seg_param_start + 9 * n_seg, dtype=np.float64)
+    lb = [-2.5] * 3 + [-6.0] * 3
+    ub = [+2.5] * 3 + [+6.0] * 3
+    if cfg.share_time_offset:
+        x0[6] = float(
+            np.clip(np.median(tau_inits), -cfg.max_time_offset_s, cfg.max_time_offset_s)
+        )
+        lb.append(-cfg.max_time_offset_s)
+        ub.append(+cfg.max_time_offset_s)
+    else:
+        for k in range(n_seg):
+            x0[6 + k] = float(
+                np.clip(tau_inits[k], -cfg.max_time_offset_s, cfg.max_time_offset_s)
+            )
+            lb.append(-cfg.max_time_offset_s)
+            ub.append(+cfg.max_time_offset_s)
+
+    for k, s in enumerate(segs):
+        off = seg_param_start + k * 9
+        x0[off + 6 : off + 9] = s["g_w0"]
+        lb.extend(
+            [-cfg.max_gyro_bias_rad_s] * 3
+            + [-cfg.max_acc_bias_m_s2] * 3
+            + [-2.5, -2.5, -11.5]
+        )
+        ub.extend(
+            [+cfg.max_gyro_bias_rad_s] * 3
+            + [+cfg.max_acc_bias_m_s2] * 3
+            + [+2.5, +2.5, -8.0]
+        )
+
+    r_init = eval_vec(x0)
+    cost_init = float(0.5 * np.dot(r_init, r_init))
+    sol = least_squares(
+        eval_vec,
+        x0,
+        bounds=(np.asarray(lb, dtype=np.float64), np.asarray(ub, dtype=np.float64)),
+        method="trf",
+        loss="huber",
+        f_scale=2.0,
+        max_nfev=max_nfev or cfg.max_nfev,
+    )
+    details = eval_vec(sol.x, return_details=True)
+    R_li = details["R_LI"]
+    t_li = details["t_LI"]
+
+    obs: dict[str, Any] = {}
+    if compute_obs:
+        k_dim = int(details["kinematic_dim"])
+        J_kin = sol.jac[:k_dim, :]
+        # Transform translation column perturbation from p_IL to t_LI = -R_LI @ p_IL
+        # Wait: ||J_p_IL|| singular values equal ||J_t_LI|| singular values since R_LI is orthogonal!
+        H = J_kin.T @ J_kin
+        H_cc = H[:6, :6]
+        H_ca = H[:6, 6:]
+        H_aa = H[6:, 6:] + 1e-6 * np.eye(H.shape[0] - 6)
+        H_ext = H_cc - H_ca @ np.linalg.solve(H_aa, H_ca.T)
+        H_ext = 0.5 * (H_ext + H_ext.T)
+        eig_rot = np.sort(np.maximum(0.0, np.linalg.eigvalsh(H_ext[:3, :3])))
+        # Translate information eigenvalues into singular-value scale for parity with GRIL gates
+        eig_tr3 = np.sort(np.maximum(0.0, np.linalg.eigvalsh(H_ext[3:6, 3:6])))
+        # Also evaluate planar XY sub-block after projecting out Z
+        H_t_xy = H_ext[3:5, 3:5] - np.outer(H_ext[3:5, 5], H_ext[3:5, 5]) / max(
+            1e-9, float(H_ext[5, 5])
+        )
+        eig_tr2 = np.sort(
+            np.maximum(0.0, np.linalg.eigvalsh(0.5 * (H_t_xy + H_t_xy.T)))
+        )
+        sv3 = np.sqrt(eig_tr3)[::-1]
+        sv2 = np.sqrt(eig_tr2)[::-1]
+        obs = {
+            "total_states": int(sum(s["states"] for s in details["segments"])),
+            "rotation_hessian_eigenvalues": [float(v) for v in eig_rot],
+            "translation_3d_singular_values": [float(v) for v in sv3],
+            "translation_xy_singular_values": [float(v) for v in sv2],
+        }
+
+    return {
+        "R_LI": R_li,
+        "t_LI": t_li,
+        "segments": details["segments"],
+        "observability": obs,
+        "cost_initial": cost_init,
+        "cost_final": float(sol.cost),
+        "solver_usable": bool(sol.success or sol.status > 0),
+    }
+
+
+def _matrix_sqrt_info(info: np.ndarray) -> np.ndarray:
+    sym = 0.5 * (info + info.T)
+    eigvals, eigvecs = np.linalg.eigh(sym)
+    eigvals = np.maximum(eigvals, 1e-12)
+    return (eigvecs * np.sqrt(eigvals)) @ eigvecs.T
+
+
+def _se3_from_rt(R: np.ndarray, t: np.ndarray) -> np.ndarray:
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = R
+    T[:3, 3] = t
+    return T
+
+
+def solve_preint_multi_lidar_joint(
+    sensor_traces: dict[str, list[Path]],
+    *,
+    l2l_edges: list[dict[str, Any]] | None = None,
+    z_cm_prior_m: float | None = None,
+    z_cm_prior_sigma_m: float = 0.04,
+    rotation_seeds: dict[str, np.ndarray] | None = None,
+    translation_seeds: dict[str, np.ndarray] | None = None,
+    cfg: PreintCalibConfig = PreintCalibConfig(),
+) -> dict[str, Any]:
+    """Unified SE(3) IMU preintegration (+ optional L2L graph) for 1..N LiDARs.
+
+    When `len(sensor_traces) == 1` and `l2l_edges` is empty, reduces identically
+    to single-LiDAR multi-segment calibration. When `len(sensor_traces) >= 2`,
+    couples all K sensors across all S segments with shared per-segment IMU
+    biases `(b_g,s, b_a,s)` and optional static/low-speed L2L SE(3) factors.
+    """
+    if not sensor_traces:
+        raise ValueError("sensor_traces must not be empty")
+    sensor_names = list(sensor_traces.keys())
+    n_sensors = len(sensor_names)
+    n_segs = len(sensor_traces[sensor_names[0]])
+    if n_segs == 0:
+        raise ValueError("Each sensor must provide at least one segment trace")
+    for s_name in sensor_names:
+        if len(sensor_traces[s_name]) != n_segs:
+            raise ValueError(
+                f"All sensors must share the same segment count; {s_name} has "
+                f"{len(sensor_traces[s_name])} vs {n_segs}"
+            )
+
+    segs_by_sensor: dict[str, list[dict[str, Any]]] = {
+        s_name: [_prepare_segment(Path(p), cfg) for p in sensor_traces[s_name]]
+        for s_name in sensor_names
+    }
+    R0_by_sensor: dict[str, np.ndarray] = {}
+    p_il0_by_sensor: dict[str, np.ndarray] = {}
+    tau0_by_sensor: dict[str, list[float]] = {}
+    for s_name in sensor_names:
+        if rotation_seeds and s_name in rotation_seeds:
+            R0 = _project_so3(np.asarray(rotation_seeds[s_name], dtype=np.float64))
+            _, taus = _init_rotation_and_lags(segs_by_sensor[s_name], cfg)
+        else:
+            R0, taus = _init_rotation_and_lags(segs_by_sensor[s_name], cfg)
+        R0_by_sensor[s_name] = R0
+        tau0_by_sensor[s_name] = taus
+        if translation_seeds and s_name in translation_seeds:
+            t_seed = np.asarray(translation_seeds[s_name], dtype=np.float64)
+            p_il0_by_sensor[s_name] = -(R0.T @ t_seed)
+        else:
+            p_il0_by_sensor[s_name] = np.zeros(3, dtype=np.float64)
+
+    edges = list(l2l_edges or [])
+    whiteners = [
+        _matrix_sqrt_info(np.asarray(e["info_matrix_6d"], dtype=np.float64))
+        for e in edges
+    ]
+    sensor_index = {name: idx for idx, name in enumerate(sensor_names)}
+
+    # Parameter vector layout:
+    # [0 .. 6K): per sensor k: [rvec_k(3), p_il_k(3)]
+    # [6K .. 6K + K*n_tau): time offsets (shared per sensor or per sensor*segment)
+    # followed by per segment s: bg_s(3), ba_s(3), and per sensor k: g_W_{k,s}(3)
+    n_tau_per_sensor = 1 if cfg.share_time_offset else n_segs
+    ext_dim = 6 * n_sensors
+    tau_start = ext_dim
+    seg_block_start = tau_start + n_sensors * n_tau_per_sensor
+    seg_stride = 6 + 3 * n_sensors
+
+    def _eval(x: np.ndarray, return_details: bool = False):
+        R_list: list[np.ndarray] = []
+        p_il_list: list[np.ndarray] = []
+        t_li_list: list[np.ndarray] = []
+        T_IK_list: list[np.ndarray] = []
+        for k, s_name in enumerate(sensor_names):
+            rk = x[6 * k : 6 * k + 3]
+            pk = x[6 * k + 3 : 6 * k + 6]
+            R_li = Rot.from_rotvec(rk).as_matrix() @ R0_by_sensor[s_name]
+            t_li = -(R_li @ pk)
+            R_list.append(R_li)
+            p_il_list.append(pk)
+            t_li_list.append(t_li)
+            T_IK_list.append(_se3_from_rt(R_li, t_li))
+
+        res_kin: list[np.ndarray] = []
+        res_prior: list[np.ndarray] = []
+        per_sensor_segs: dict[str, list[dict[str, Any]]] = {
+            name: [] for name in sensor_names
+        }
+
+        for seg_idx in range(n_segs):
+            s_off = seg_block_start + seg_idx * seg_stride
+            bg = x[s_off : s_off + 3]
+            ba = x[s_off + 3 : s_off + 6]
+            for k, s_name in enumerate(sensor_names):
+                s = segs_by_sensor[s_name][seg_idx]
+                R_li = R_list[k]
+                p_il = p_il_list[k]
+                if cfg.share_time_offset:
+                    tau = float(x[tau_start + k])
+                else:
+                    tau = float(x[tau_start + k * n_segs + seg_idx])
+                g_off = s_off + 6 + 3 * k
+                g_w = x[g_off : g_off + 3]
+
+                t_lv = s["t_lv"]
+                w_iq = _interp_vec3(
+                    s["t_i"], s["w_i"], t_lv + tau, require_within_bounds=False
+                )
+                a_iq = _interp_vec3(
+                    s["t_i"], s["a_i"], t_lv + tau, require_within_bounds=False
+                )
+                e_gyro = s["w_lv"] @ R_li.T - w_iq + bg
+                r_gyro = (e_gyro / cfg.gyro_sigma_rad_s).reshape(-1)
+
+                f_w = np.einsum("nij,nj->ni", s["R_lv"], (a_iq - ba) @ R_li)
+                dt_s = s["dt_s"]
+                V = np.zeros_like(f_w)
+                V[1:] = np.cumsum(0.5 * (f_w[:-1] + f_w[1:]) * dt_s[:, None], axis=0)
+                S = np.zeros_like(f_w)
+                S[1:] = np.cumsum(0.5 * (V[:-1] + V[1:]) * dt_s[:, None], axis=0)
+
+                i0, i1, i2 = s["idx0"], s["idx1"], s["idx2"]
+                dt01, dt12, dt02 = s["dt01"], s["dt12"], s["dt02"]
+                pI0 = s["p_lv"][i0] + np.einsum("nij,j->ni", s["R_lv"][i0], p_il)
+                pI1 = s["p_lv"][i1] + np.einsum("nij,j->ni", s["R_lv"][i1], p_il)
+                pI2 = s["p_lv"][i2] + np.einsum("nij,j->ni", s["R_lv"][i2], p_il)
+                J1 = (S[i1] - S[i0]) - V[i0] * dt01[:, None]
+                J2 = (S[i2] - S[i0]) - V[i0] * dt02[:, None]
+                lhs = (pI2 - pI0) / dt02[:, None] - (pI1 - pI0) / dt01[:, None]
+                rhs = 0.5 * dt12[:, None] * g_w[None, :] + (
+                    J2 / dt02[:, None] - J1 / dt01[:, None]
+                )
+                e_pos = lhs - rhs
+                r_pos = (e_pos / cfg.pos_vel_sigma_m_s).reshape(-1)
+                r_g = np.array(
+                    [
+                        (np.linalg.norm(g_w) - cfg.gravity_norm_ref)
+                        / cfg.gravity_norm_sigma
+                    ]
+                )
+                res_kin.extend([r_gyro, r_pos])
+                res_prior.append(r_g)
+
+                if return_details:
+                    ba_lid = R_li.T @ ba
+                    axes = ("x", "y", "z")
+                    sat_a = [
+                        ax
+                        for ax, val in zip(axes, ba)
+                        if abs(float(val)) >= cfg.max_acc_bias_m_s2 - 1e-4
+                    ]
+                    sat_g = [
+                        ax
+                        for ax, val in zip(axes, bg)
+                        if abs(float(val)) >= cfg.max_gyro_bias_rad_s - 1e-4
+                    ]
+                    per_sensor_segs[s_name].append(
+                        {
+                            "index": seg_idx,
+                            "trace": s["trace"],
+                            "states": int(len(t_lv)),
+                            "effective_time_offset_s": float(tau),
+                            "pos_vel_rms_m_s": float(np.sqrt(np.mean(e_pos**2))),
+                            "gyro_rms_rad_s": float(np.sqrt(np.mean(e_gyro**2))),
+                            "gyro_bias_imu_rad_s": [float(v) for v in bg],
+                            "acc_bias_imu_m_s2": [float(v) for v in ba],
+                            "acc_bias_lidar_m_s2": [float(v) for v in ba_lid],
+                            "acc_bias_saturated_axes": sat_a,
+                            "gyro_bias_saturated_axes": sat_g,
+                            "gravity_world_m_s2": [float(v) for v in g_w],
+                        }
+                    )
+
+        # Static/low-speed L2L SE(3) coupling factors across any pair of sensors
+        for edge, W_edge in zip(edges, whiteners):
+            sa = str(edge.get("sensor_a", sensor_names[0]))
+            sb = str(
+                edge.get(
+                    "sensor_b", sensor_names[1] if n_sensors > 1 else sensor_names[0]
+                )
+            )
+            ia = sensor_index[sa]
+            ib = sensor_index[sb]
+            T_AB_pred = np.linalg.inv(T_IK_list[ia]) @ T_IK_list[ib]
+            T_meas = np.asarray(edge["transformation"], dtype=np.float64)
+            res_kin.append(W_edge @ se3_log6(np.linalg.inv(T_meas) @ T_AB_pred))
+
+        if z_cm_prior_m is not None:
+            z_mean = float(np.mean([t_li[2] for t_li in t_li_list]))
+            res_prior.append(
+                np.array(
+                    [(z_mean - float(z_cm_prior_m)) / max(1e-4, z_cm_prior_sigma_m)]
+                )
+            )
+
+        vec = np.concatenate(res_kin + res_prior)
+        if return_details:
+            return {
+                "R_list": R_list,
+                "t_list": t_li_list,
+                "T_IK_list": T_IK_list,
+                "per_sensor_segs": per_sensor_segs,
+                "kinematic_dim": sum(len(v) for v in res_kin),
+                "residual_vec": vec,
+            }
+        return vec
+
+    x0 = np.zeros(seg_block_start + n_segs * seg_stride, dtype=np.float64)
+    lb: list[float] = []
+    ub: list[float] = []
+    for k, s_name in enumerate(sensor_names):
+        x0[6 * k + 3 : 6 * k + 6] = p_il0_by_sensor[s_name]
+        lb.extend([-2.5] * 3 + [-6.0] * 3)
+        ub.extend([+2.5] * 3 + [+6.0] * 3)
+    for k, s_name in enumerate(sensor_names):
+        taus = tau0_by_sensor[s_name]
+        if cfg.share_time_offset:
+            x0[tau_start + k] = float(
+                np.clip(np.median(taus), -cfg.max_time_offset_s, cfg.max_time_offset_s)
+            )
+            lb.append(-cfg.max_time_offset_s)
+            ub.append(+cfg.max_time_offset_s)
+        else:
+            for seg_idx in range(n_segs):
+                x0[tau_start + k * n_segs + seg_idx] = float(
+                    np.clip(
+                        taus[seg_idx], -cfg.max_time_offset_s, cfg.max_time_offset_s
+                    )
+                )
+                lb.append(-cfg.max_time_offset_s)
+                ub.append(+cfg.max_time_offset_s)
+    for seg_idx in range(n_segs):
+        s_off = seg_block_start + seg_idx * seg_stride
+        lb.extend([-cfg.max_gyro_bias_rad_s] * 3 + [-cfg.max_acc_bias_m_s2] * 3)
+        ub.extend([+cfg.max_gyro_bias_rad_s] * 3 + [+cfg.max_acc_bias_m_s2] * 3)
+        for k, s_name in enumerate(sensor_names):
+            x0[s_off + 6 + 3 * k : s_off + 6 + 3 * (k + 1)] = segs_by_sensor[s_name][
+                seg_idx
+            ]["g_w0"]
+            lb.extend([-2.5, -2.5, -11.5])
+            ub.extend([+2.5, +2.5, -8.0])
+
+    r_init = _eval(x0)
+    cost_init = float(0.5 * np.dot(r_init, r_init))
+    sol = least_squares(
+        _eval,
+        x0,
+        bounds=(np.asarray(lb, dtype=np.float64), np.asarray(ub, dtype=np.float64)),
+        method="trf",
+        loss="huber",
+        f_scale=2.0,
+        max_nfev=cfg.max_nfev,
+    )
+    det = _eval(sol.x, return_details=True)
+
+    # Exact Schur-complement observability on the 6K extrinsic manifold
+    k_dim = int(det["kinematic_dim"])
+    J_kin = sol.jac[:k_dim, :]
+    H = J_kin.T @ J_kin
+    H_cc = H[:ext_dim, :ext_dim]
+    H_ca = H[:ext_dim, ext_dim:]
+    H_aa = H[ext_dim:, ext_dim:] + 1e-6 * np.eye(H.shape[0] - ext_dim)
+    H_ext = 0.5 * (
+        (H_cc - H_ca @ np.linalg.solve(H_aa, H_ca.T))
+        + (H_cc - H_ca @ np.linalg.solve(H_aa, H_ca.T)).T
+    )
+
+    per_sensor_out: dict[str, Any] = {}
+    for k, s_name in enumerate(sensor_names):
+        R_li = det["R_list"][k]
+        t_li = det["t_list"][k]
+        R_il = R_li.T
+        t_il = -(R_il @ t_li)
+        q_il_xyzw = Rot.from_matrix(R_il).as_quat()
+        q_il_wxyz = [
+            float(q_il_xyzw[3]),
+            float(q_il_xyzw[0]),
+            float(q_il_xyzw[1]),
+            float(q_il_xyzw[2]),
+        ]
+        eul_xyz = Rot.from_matrix(R_li).as_euler("xyz", degrees=True)
+        segs_k = det["per_sensor_segs"][s_name]
+        bg_mean = np.mean([s["gyro_bias_imu_rad_s"] for s in segs_k], axis=0)
+        ba_mean = np.mean([s["acc_bias_imu_m_s2"] for s in segs_k], axis=0)
+        sub_H = H_ext[6 * k : 6 * k + 6, 6 * k : 6 * k + 6]
+        eig_rot_k = np.sort(np.maximum(0.0, np.linalg.eigvalsh(sub_H[:3, :3])))
+        eig_tr3_k = np.sort(np.maximum(0.0, np.linalg.eigvalsh(sub_H[3:6, 3:6])))
+        H_xy_k = sub_H[3:5, 3:5] - np.outer(sub_H[3:5, 5], sub_H[3:5, 5]) / max(
+            1e-9, float(sub_H[5, 5])
+        )
+        eig_tr2_k = np.sort(
+            np.maximum(0.0, np.linalg.eigvalsh(0.5 * (H_xy_k + H_xy_k.T)))
+        )
+        per_sensor_out[s_name] = {
+            "rotation_xyz_deg": [float(v) for v in eul_xyz],
+            "rotation_LI_matrix": R_li.tolist(),
+            "translation_LI_m": [float(v) for v in t_li],
+            "translation_IL_m": [float(v) for v in t_il],
+            "T_I_L": det["T_IK_list"][k].tolist(),
+            "q_IL_wxyz": q_il_wxyz,
+            "time_offset_s": float(segs_k[0]["effective_time_offset_s"]),
+            "gyro_bias_rad_s": [float(v) for v in bg_mean],
+            "acc_bias_m_s2": [float(v) for v in ba_mean],
+            "observability": {
+                "total_states": int(sum(s["states"] for s in segs_k)),
+                "rotation_hessian_eigenvalues": [float(v) for v in eig_rot_k],
+                "translation_3d_singular_values": [
+                    float(v) for v in np.sqrt(eig_tr3_k)[::-1]
+                ],
+                "translation_xy_singular_values": [
+                    float(v) for v in np.sqrt(eig_tr2_k)[::-1]
+                ],
+            },
+            "segments": segs_k,
+        }
+
+    obs_joint: dict[str, Any] = dict(per_sensor_out[sensor_names[0]]["observability"])
+    if n_sensors == 2:
+        # Express 12x12 dual-extrinsic Hessian in common-mode vs differential-mode coordinates
+        s_half = 0.5**0.5
+        I6 = np.eye(6, dtype=np.float64)
+        Q_cd = np.block([[s_half * I6, s_half * I6], [-s_half * I6, s_half * I6]])
+        H_cd = Q_cd @ H_ext @ Q_cd.T
+        eig_cm = np.linalg.eigvalsh(0.5 * (H_cd[:6, :6] + H_cd[:6, :6].T))
+        eig_diff = np.linalg.eigvalsh(0.5 * (H_cd[6:12, 6:12] + H_cd[6:12, 6:12].T))
+        obs_joint["common_mode_6d_eigenvalues"] = [float(v) for v in eig_cm]
+        obs_joint["differential_mode_6d_eigenvalues"] = [float(v) for v in eig_diff]
+
+    s0 = per_sensor_out[sensor_names[0]]
+    return {
+        "schema_version": 1,
+        "solver": "windowed_se3_preintegration",
+        "sensor_count": n_sensors,
+        "sensor_names": sensor_names,
+        "segment_count": n_segs,
+        "share_time_offset": bool(cfg.share_time_offset),
+        "fixed_evaluation": False,
+        "cost_initial": cost_init,
+        "cost_final": float(sol.cost),
+        "solver_usable": bool(sol.success or sol.status > 0),
+        "result": {
+            "rotation_xyz_deg": s0["rotation_xyz_deg"],
+            "rotation_LI_matrix": s0["rotation_LI_matrix"],
+            "translation_LI_m": s0["translation_LI_m"],
+            "translation_IL_m": s0["translation_IL_m"],
+            "q_IL_wxyz": s0["q_IL_wxyz"],
+            "time_offset_s": s0["time_offset_s"],
+            "gyro_bias_rad_s": s0["gyro_bias_rad_s"],
+            "acc_bias_m_s2": s0["acc_bias_m_s2"],
+        },
+        "sensors": per_sensor_out,
+        "observability": obs_joint,
+        "segments": s0["segments"],
+    }
+
+
+def solve_preint_multi_segment(
+    trace_paths: list[Path],
+    cfg: PreintCalibConfig = PreintCalibConfig(),
+) -> dict[str, Any]:
+    """Solve shared (R_LI, t_LI) across >=1 segments via SE(3) preintegration."""
+    if not trace_paths:
+        raise ValueError("trace_paths must not be empty")
+    return solve_preint_multi_lidar_joint({"lidar": trace_paths}, cfg=cfg)
+
+
+def evaluate_preint_holdout(
+    joint_result: dict[str, Any],
+    holdout_trace: Path,
+    cfg: PreintCalibConfig = PreintCalibConfig(),
+) -> dict[str, Any]:
+    """Evaluate fixed (R_LI, t_LI) on an unseen holdout segment vs zero lever arm."""
+    s = _prepare_segment(Path(holdout_trace), cfg)
+    R_li = _project_so3(
+        np.asarray(joint_result["rotation_LI_matrix"], dtype=np.float64)
+    )
+    t_li = np.asarray(joint_result["translation_LI_m"], dtype=np.float64)
+    tau_init = float(joint_result.get("time_offset_s", 0.0))
+
+    def _fit_nuisance(p_il_fixed: np.ndarray) -> dict[str, Any]:
+        def res_fn(z: np.ndarray, ret: bool = False):
+            tau = float(z[0])
+            bg = z[1:4]
+            ba = z[4:7]
+            g_w = z[7:10]
+            t_lv = s["t_lv"]
+            w_iq = _interp_vec3(
+                s["t_i"], s["w_i"], t_lv + tau, require_within_bounds=False
+            )
+            a_iq = _interp_vec3(
+                s["t_i"], s["a_i"], t_lv + tau, require_within_bounds=False
+            )
+            e_gyro = s["w_lv"] @ R_li.T - w_iq + bg
+            f_w = np.einsum("nij,nj->ni", s["R_lv"], (a_iq - ba) @ R_li)
+            dt_s = s["dt_s"]
+            V = np.zeros_like(f_w)
+            V[1:] = np.cumsum(0.5 * (f_w[:-1] + f_w[1:]) * dt_s[:, None], axis=0)
+            S = np.zeros_like(f_w)
+            S[1:] = np.cumsum(0.5 * (V[:-1] + V[1:]) * dt_s[:, None], axis=0)
+            i0, i1, i2 = s["idx0"], s["idx1"], s["idx2"]
+            dt01, dt12, dt02 = s["dt01"], s["dt12"], s["dt02"]
+            pI0 = s["p_lv"][i0] + np.einsum("nij,j->ni", s["R_lv"][i0], p_il_fixed)
+            pI1 = s["p_lv"][i1] + np.einsum("nij,j->ni", s["R_lv"][i1], p_il_fixed)
+            pI2 = s["p_lv"][i2] + np.einsum("nij,j->ni", s["R_lv"][i2], p_il_fixed)
+            J1 = (S[i1] - S[i0]) - V[i0] * dt01[:, None]
+            J2 = (S[i2] - S[i0]) - V[i0] * dt02[:, None]
+            lhs = (pI2 - pI0) / dt02[:, None] - (pI1 - pI0) / dt01[:, None]
+            rhs = 0.5 * dt12[:, None] * g_w[None, :] + (
+                J2 / dt02[:, None] - J1 / dt01[:, None]
+            )
+            e_pos = lhs - rhs
+            r_g = np.array(
+                [(np.linalg.norm(g_w) - cfg.gravity_norm_ref) / cfg.gravity_norm_sigma]
+            )
+            if ret:
+                return {
+                    "tau_s": tau,
+                    "pos_vel_rms_m_s": float(np.sqrt(np.mean(e_pos**2))),
+                    "gyro_rms_rad_s": float(np.sqrt(np.mean(e_gyro**2))),
+                    "acc_bias_saturated_axes": [
+                        ax
+                        for ax, val in zip(("x", "y", "z"), ba)
+                        if abs(float(val)) >= cfg.max_acc_bias_m_s2 - 1e-4
+                    ],
+                }
+            return np.concatenate(
+                [
+                    (e_gyro / cfg.gyro_sigma_rad_s).reshape(-1),
+                    (e_pos / cfg.pos_vel_sigma_m_s).reshape(-1),
+                    r_g,
+                ]
+            )
+
+        z0 = np.array(
+            [
+                np.clip(tau_init, -cfg.max_time_offset_s, cfg.max_time_offset_s),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                -cfg.gravity_norm_ref,
+            ],
+            dtype=np.float64,
+        )
+        lb = np.array(
+            [-cfg.max_time_offset_s]
+            + [-cfg.max_gyro_bias_rad_s] * 3
+            + [-cfg.max_acc_bias_m_s2] * 3
+            + [-2.5, -2.5, -11.5],
+            dtype=np.float64,
+        )
+        ub = np.array(
+            [+cfg.max_time_offset_s]
+            + [+cfg.max_gyro_bias_rad_s] * 3
+            + [+cfg.max_acc_bias_m_s2] * 3
+            + [+2.5, +2.5, -8.0],
+            dtype=np.float64,
+        )
+        sol = least_squares(
+            res_fn, z0, bounds=(lb, ub), loss="huber", f_scale=2.0, max_nfev=80
+        )
+        return res_fn(sol.x, ret=True)
+
+    p_il_cal = -(R_li.T @ t_li)
+    cal = _fit_nuisance(p_il_cal)
+    zero = _fit_nuisance(np.zeros(3, dtype=np.float64))
+    return {
+        "evaluated_states": int(len(s["t_lv"])),
+        "tau_aligned_s": cal["tau_s"],
+        "pos_vel_rms_m_s": cal["pos_vel_rms_m_s"],
+        "pos_vel_rms_zero_translation_m_s": zero["pos_vel_rms_m_s"],
+        "gyro_rms_rad_s": cal["gyro_rms_rad_s"],
+        "lever_arm_improved_holdout_pos": bool(
+            cal["pos_vel_rms_m_s"] + 1e-4 < zero["pos_vel_rms_m_s"]
+        ),
+        "acc_bias_saturated_axes": cal["acc_bias_saturated_axes"],
+    }
+
+
+def write_preint_result_txt(report: dict[str, Any], output_path: Path) -> Path:
+    """Write GRIL-compatible `GRIL_Calib_result.txt` for shared downstream tools."""
+    r = report["result"]
+    R = np.asarray(r["rotation_LI_matrix"], dtype=np.float64)
+    t = np.asarray(r["translation_LI_m"], dtype=np.float64)
+    eul = r["rotation_xyz_deg"]
+    bg = r["gyro_bias_rad_s"]
+    ba = r["acc_bias_m_s2"]
+    tau = float(r["time_offset_s"])
+    lines = [
+        f"Rotation LiDAR to IMU (degree)     = {eul[0]:10.6f} {eul[1]:10.6f} {eul[2]:10.6f}",
+        f"Translation LiDAR to IMU (meter)   = {t[0]:10.6f} {t[1]:10.6f} {t[2]:10.6f}",
+        f"Time Lag IMU to LiDAR (second)     = {tau:10.6f}",
+        f"Bias of Gyroscope  (rad/s)         = {bg[0]:10.6f} {bg[1]:10.6f} {bg[2]:10.6f}",
+        f"Bias of Accelerometer (meters/s^2) = {ba[0]:10.6f} {ba[1]:10.6f} {ba[2]:10.6f}",
+        "",
+        "Homogeneous Transformation Matrix from LiDAR frmae L to IMU frame I:",
+        f" {R[0,0]:9.6f} {R[0,1]:9.6f} {R[0,2]:9.6f} {t[0]:9.6f}",
+        f" {R[1,0]:9.6f} {R[1,1]:9.6f} {R[1,2]:9.6f} {t[1]:9.6f}",
+        f" {R[2,0]:9.6f} {R[2,1]:9.6f} {R[2,2]:9.6f} {t[2]:9.6f}",
+        "  0.000000  0.000000  0.000000  1.000000",
+        "",
+    ]
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text("\n".join(lines))
+    return output_path
