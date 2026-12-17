@@ -45,6 +45,7 @@ from lidar2imu.evaluation.dual_sensor_diagnostics import (
     _extract_orthogonal_wall_slices,
     _filter_range,
     _fit_ground_plane_ransac,
+    _integrate_short_imu_trajectory,
     write_colored_dual_pcd,
 )
 from lidar2imu.evaluation.quality_gates import (
@@ -83,7 +84,7 @@ class SegmentedDualCalibrationConfig:
     t_z_prior_b_m: float | None = None
     t_z_prior_sigma_m: float = 0.04
     odom_voxel_m: float = 0.35
-    odom_max_points_per_scan: int = 4500
+    odom_max_points_per_scan: int = 12000
     preint_window_s: float = 1.5
     preint_stride_s: float = 0.5
     recover_gap_windows: bool = True
@@ -830,27 +831,8 @@ def _evaluate_dual_static_and_turn_overlays(
             R_A, p_A = T_A[:3, :3], T_A[:3, 3]
             R_B, p_B = T_B[:3, :3], T_B[:3, 3]
             t_il_a = -(R_A.T @ p_A)
-            mask = (holdout_a["imu_t"] >= t0 + tau_a_u - 0.1) & (
-                holdout_a["imu_t"] <= t1 + tau_a_u + 0.1
-            )
-            ts = holdout_a["imu_t"][mask]
-            ws = holdout_a["imu_w"][mask] - bg_a
-            fs = holdout_a["imu_a"][mask]
-            rots = np.zeros((len(ts), 3, 3))
-            rots[0] = np.eye(3)
-            for k in range(len(ts) - 1):
-                rots[k + 1] = (
-                    rots[k]
-                    @ Rot.from_rotvec(
-                        0.5 * (ws[k] + ws[k + 1]) * (ts[k + 1] - ts[k])
-                    ).as_matrix()
-                )
-            acc_w = np.einsum("nij,nj->ni", rots, fs)
-            v_spec = np.zeros((len(ts), 3))
-            for k in range(len(ts) - 1):
-                v_spec[k + 1] = v_spec[k] + 0.5 * (acc_w[k] + acc_w[k + 1]) * (
-                    ts[k + 1] - ts[k]
-                )
+            t_s_a = t0 + tau_a_u
+            t_e_a = t1 + tau_a_u
             v_i0 = R_A @ (
                 holdout_a["lid_R"][best_i0].T @ holdout_a["lid_v"][best_i0]
                 + np.cross(holdout_a["lid_w"][best_i0], t_il_a)
@@ -863,12 +845,28 @@ def _evaluate_dual_static_and_turn_overlays(
                     + np.cross(holdout_a["lid_w"][i1], t_il_a)
                 )
             )
-            g_eff = (v_i1 - v_i0 - v_spec[-1]) / max(1e-3, float(ts[-1] - ts[0]))
-            vel = v_i0[None, :] + v_spec + np.outer(ts - ts[0], g_eff)
-            pos = np.zeros((len(ts), 3))
-            for k in range(len(ts) - 1):
-                pos[k + 1] = pos[k] + 0.5 * (vel[k] + vel[k + 1]) * (ts[k + 1] - ts[k])
-            rv = Rot.from_matrix(rots).as_rotvec()
+            R_I0_W = R_A @ holdout_a["lid_R"][best_i0].T
+            p_I_w = holdout_a["lid_p"][best_i0 : i1 + 1] + np.einsum(
+                "nij,j->ni", holdout_a["lid_R"][best_i0 : i1 + 1], t_il_a
+            )
+            p_imu_obs = (p_I_w - p_I_w[0]) @ R_I0_W.T
+            t_imu_obs = lt_a[best_i0 : i1 + 1] + tau_a_u
+            traj = _integrate_short_imu_trajectory(
+                holdout_a["imu_t"],
+                holdout_a["imu_w"],
+                holdout_a["imu_a"],
+                t_start=t_s_a,
+                t_end=t_e_a,
+                gyro_bias=bg_a,
+                acc_bias=np.zeros(3, dtype=np.float64),
+                v_imu_start=v_i0,
+                v_imu_end=v_i1,
+                p_imu_obs=p_imu_obs,
+                t_imu_obs=t_imu_obs,
+            )
+            ts = traj["t"]
+            pos = traj["pos"]
+            rv = traj["rotvec"]
 
             pts_a_w, pts_b_w = [], []
             for si in range(best_i0, i1 + 1):

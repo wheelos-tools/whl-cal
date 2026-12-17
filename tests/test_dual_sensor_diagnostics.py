@@ -328,6 +328,72 @@ class TestDualSensorDiagnostics(unittest.TestCase):
                 30.0,
             )
 
+    def test_short_imu_trajectory_least_squares_rejects_endpoint_velocity_lag(
+        self,
+    ) -> None:
+        from lidar2imu.evaluation.dual_sensor_diagnostics import (
+            _integrate_short_imu_trajectory,
+        )
+
+        ts = np.arange(0.0, 2.7, 0.01)
+        g_true = np.array([0.0, -0.1, -9.81])
+        v0_true = np.array([0.2, 3.5, 0.0])
+        wz = 0.35
+        yaw = wz * ts
+        pos_true = np.column_stack(
+            [
+                v0_true[0] * ts + 0.3 * np.sin(1.2 * ts),
+                v0_true[1] * ts + 0.2 * (1.0 - np.cos(1.2 * ts)),
+                np.zeros_like(ts),
+            ]
+        )
+        vel_true = np.column_stack(
+            [
+                v0_true[0] + 0.36 * np.cos(1.2 * ts),
+                v0_true[1] + 0.24 * np.sin(1.2 * ts),
+                np.zeros_like(ts),
+            ]
+        )
+        acc_w = np.column_stack(
+            [
+                -0.432 * np.sin(1.2 * ts),
+                0.288 * np.cos(1.2 * ts),
+                np.zeros_like(ts),
+            ]
+        )
+        imu_w = np.column_stack(
+            [np.zeros_like(ts), np.zeros_like(ts), np.full_like(ts, wz)]
+        )
+        imu_a = np.empty_like(acc_w)
+        for k in range(len(ts)):
+            R_wi = Rot.from_euler("z", float(yaw[k])).as_matrix()
+            imu_a[k] = R_wi.T @ (acc_w[k] - g_true)
+
+        # Feed intentionally lagged endpoint velocities alongside 30Hz positions
+        t_obs = np.arange(0.0, 2.61, 1.0 / 30.0)
+        p_obs = np.column_stack(
+            [np.interp(t_obs, ts, pos_true[:, ax]) for ax in range(3)]
+        )
+        traj = _integrate_short_imu_trajectory(
+            ts,
+            imu_w,
+            imu_a,
+            t_start=0.0,
+            t_end=2.6,
+            gyro_bias=np.zeros(3),
+            acc_bias=np.zeros(3),
+            v_imu_start=vel_true[0] + np.array([0.25, -0.20, 0.0]),
+            v_imu_end=vel_true[260] + np.array([-0.25, 0.20, 0.0]),
+            p_imu_obs=p_obs,
+            t_imu_obs=t_obs,
+        )
+        pos_fit = np.column_stack(
+            [np.interp(t_obs, traj["t"], traj["pos"][:, ax]) for ax in range(3)]
+        )
+        rms_err = float(np.sqrt(np.mean(np.sum((pos_fit - p_obs) ** 2, axis=1))))
+        self.assertLess(rms_err, 0.005)
+        self.assertLess(abs(float(traj["g_eff_norm"][0]) - 9.81), 0.15)
+
     def test_evaluate_trajectories_recovers_ant2outposoffset_lever_arm(self) -> None:
         import importlib.util
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
@@ -21,6 +23,7 @@ from lidar2imu.evaluation.quality_gates import (
 )
 from lidar2imu.evaluation.segment_diagnostics import (
     SegmentScreeningConfig,
+    _inventory_record_channels,
     screen_segments,
 )
 from lidar2imu.models import CanonicalDataset, ImuBatch, LidarBatch
@@ -188,6 +191,42 @@ def _write_kinematic_batch_trace(
 
 
 class SegmentedWorkflowTest(unittest.TestCase):
+    def test_record_channel_inventory_uses_supported_cyber_record_metadata(
+        self,
+    ) -> None:
+        channels = {
+            "/apollo/sensor/gnss/corrected_imu": SimpleNamespace(
+                message_number=123, message_type="apollo.drivers.gnss.Imu"
+            ),
+            "/apollo/sensor/vanjeelidar/left_front/PointCloud2": SimpleNamespace(
+                message_number=45,
+                message_type="apollo.drivers.flat.PointCloud",
+            ),
+        }
+
+        class FakeRecord:
+            _impl = SimpleNamespace(_py_reader=SimpleNamespace(channels=channels))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read_raw_messages(self, topics=None):
+                raise AssertionError("channel metadata should avoid scanning messages")
+
+        with patch(
+            "lidar2imu.evaluation.segment_diagnostics.Record", return_value=FakeRecord()
+        ):
+            counts, types = _inventory_record_channels(["capture.record.00000"])
+
+        self.assertEqual(counts["/apollo/sensor/gnss/corrected_imu"], 123)
+        self.assertEqual(
+            types["/apollo/sensor/vanjeelidar/left_front/PointCloud2"],
+            "apollo.drivers.flat.PointCloud",
+        )
+
     def test_quality_gates_planar_2x2_rejects_straight_pitch_jitter(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp) / "straight_jitter"
@@ -281,9 +320,7 @@ class SegmentedWorkflowTest(unittest.TestCase):
                 out_dir,
                 SegmentScreeningConfig(),
             )
-            classes = {
-                s["segment_id"]: s["classification"] for s in report["segments"]
-            }
+            classes = {s["segment_id"]: s["classification"] for s in report["segments"]}
             self.assertEqual(classes["01_static_anchor"], "STATIC_ANCHOR")
             self.assertEqual(classes["02_short_clip"], "STATIC_SHORT")
             self.assertEqual(classes["03_gapped"], "REJECT_GAP")

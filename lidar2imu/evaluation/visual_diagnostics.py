@@ -109,6 +109,26 @@ def evaluate_single_turn_imu_submap(
     v_I0 = R_LI @ (v_L0_local + np.cross(batch["lid_w"][i0], T_IL))
     v_I1_in_I1 = R_LI @ (v_L1_local + np.cross(batch["lid_w"][i1], T_IL))
     v_I1_in_I0 = R_I0_I1 @ v_I1_in_I1
+    p_seg = batch["lid_p"][i0 : i1 + 1]
+    v_seg = batch["lid_v"][i0 : i1 + 1]
+    t_seg = lid_t[i0 : i1 + 1]
+    p_disp = float(np.linalg.norm(p_seg[-1] - p_seg[0]))
+    p_from_v = np.zeros_like(p_seg)
+    if len(t_seg) > 1:
+        p_from_v[1:] = np.cumsum(
+            0.5 * (v_seg[:-1] + v_seg[1:]) * np.diff(t_seg)[:, None], axis=0
+        )
+    pv_consistent = (
+        p_disp > 0.3
+        and float(np.max(np.linalg.norm((p_seg - p_seg[0]) - p_from_v, axis=1))) < 0.35
+    )
+    p_imu_obs = None
+    t_imu_obs = None
+    if pv_consistent:
+        R_I0_W = R_LI @ batch["lid_R"][i0].T
+        p_I_w = p_seg + np.einsum("nij,j->ni", batch["lid_R"][i0 : i1 + 1], T_IL)
+        p_imu_obs = (p_I_w - p_I_w[0]) @ R_I0_W.T
+        t_imu_obs = t_seg + tau
 
     traj = _integrate_short_imu_trajectory(
         access.imu_t_s,
@@ -120,6 +140,8 @@ def evaluate_single_turn_imu_submap(
         acc_bias=ba,
         v_imu_start=v_I0,
         v_imu_end=v_I1_in_I0,
+        p_imu_obs=p_imu_obs,
+        t_imu_obs=t_imu_obs,
     )
     rot_deg = float(np.degrees(np.linalg.norm(traj["rotvec"][-1] - traj["rotvec"][0])))
 

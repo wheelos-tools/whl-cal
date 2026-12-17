@@ -7,7 +7,9 @@ or silently dropping samples.
 
 from __future__ import annotations
 
+import gc
 import math
+import tempfile
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -18,7 +20,7 @@ import yaml
 
 from lidar2imu.adapters import create_adapter
 from lidar2imu.adapters.base import AdapterConfig
-from lidar2imu.dataset_io import MANIFEST_NAME, file_sha256, write_dataset
+from lidar2imu.dataset_io import MANIFEST_NAME, file_sha256, load_dataset, write_dataset
 from lidar2imu.evaluation.input_contract import write_input_contract
 from lidar2imu.models import CanonicalDataset, ImuBatch, LidarBatch, StaticTransform
 from lidar2imu.time_axis import replay_hard_offset_ns
@@ -28,6 +30,7 @@ from lidar2imu.time_axis import replay_hard_offset_ns
 class SegmentScreeningConfig:
     max_lidar_gap_s: float = 0.25
     max_imu_gap_s: float = 0.05
+    max_scan_overlap_s: float = 0.002
     min_segment_scans: int = 100
     min_segment_duration_s: float = 10.0
     min_eligible_duration_s: float = 50.0
@@ -366,11 +369,14 @@ def audit_and_segment_dataset(
 
     max_lidar_gap_ns = int(round(config.max_lidar_gap_s * 1e9))
     max_imu_gap_ns = int(round(config.max_imu_gap_s * 1e9))
+    max_scan_overlap_ns = int(round(max(0.0, config.max_scan_overlap_s) * 1e9))
 
     dropped_scans: list[dict[str, Any]] = []
     split_events: list[dict[str, Any]] = []
     bad_scan_indices: set[int] = set()
     gap_split_indices: set[int] = set()
+    jitter_overlap_count = 0
+    max_jitter_overlap_ms = 0.0
 
     scan_ends_ns = np.empty(n_scans, dtype=np.int64)
     prev_valid_end: int | None = None
@@ -416,10 +422,15 @@ def audit_and_segment_dataset(
             if t_start <= prev_valid_start:
                 reason = "nonmonotonic_scan_timestamp"
             elif prev_valid_end is not None and t_start <= prev_valid_end:
-                reason = "inter_scan_overlap"
-                detail = {
-                    "overlap_ms": round(float((prev_valid_end - t_start) * 1e-6), 4)
-                }
+                overlap_ns = prev_valid_end - t_start
+                if overlap_ns > max_scan_overlap_ns:
+                    reason = "inter_scan_overlap"
+                    detail = {"overlap_ms": round(float(overlap_ns * 1e-6), 4)}
+                else:
+                    jitter_overlap_count += 1
+                    max_jitter_overlap_ms = max(
+                        max_jitter_overlap_ms, float(overlap_ns * 1e-6)
+                    )
 
         if reason is not None:
             bad_scan_indices.add(idx)
@@ -524,6 +535,7 @@ def audit_and_segment_dataset(
             contiguous_ranges.append((sub_start, s1))
 
     segments_out: list[dict[str, Any]] = []
+    static_anchors_out: list[dict[str, Any]] = []
     retained_scans_all = 0
     retained_points_all = 0
     retained_scans_eligible = 0
@@ -572,10 +584,50 @@ def audit_and_segment_dataset(
             (int(lidar.scan_timestamps_ns[e - 1]) - int(lidar.scan_timestamps_ns[s]))
             * 1e-9
         )
+        t_req_start = int(lidar.scan_timestamps_ns[s])
+        t_req_end = int(scan_ends_ns[e - 1])
+        imu_first = max(
+            0, int(np.searchsorted(imu_aligned_ns, t_req_start, side="right")) - 1
+        )
+        imu_stop = min(
+            n_imu, int(np.searchsorted(imu_aligned_ns, t_req_end, side="left")) + 1
+        )
+        imu_bracket_ok = not (
+            imu_stop - imu_first < 2
+            or int(imu_aligned_ns[imu_first]) > t_req_start
+            or int(imu_aligned_ns[imu_stop - 1]) < t_req_end
+        )
+
         if (
             scan_count < config.min_segment_scans
             or dur_s < config.min_segment_duration_s
         ):
+            if imu_bracket_ok and scan_count >= 25 and dur_s >= 3.0:
+                w_seg = imu.angular_velocity[imu_first:imu_stop]
+                if float(np.max(np.abs(w_seg[:, 2]))) < 0.05:
+                    st_id = f"{source_label}_static_{len(static_anchors_out):02d}"
+                    st_ds = _slice_dataset(
+                        normalized_ds,
+                        scan_start_idx=s,
+                        scan_end_idx=e,
+                        imu_start_idx=imu_first,
+                        imu_end_idx=imu_stop,
+                        segment_meta={
+                            "segment_id": st_id,
+                            "source_label": source_label,
+                            "classification": "STATIC_ANCHOR",
+                            "hard_time_offset_ns": int(hard_offset_ns),
+                        },
+                    )
+                    static_anchors_out.append(
+                        {
+                            "segment_id": st_id,
+                            "source_label": source_label,
+                            "dataset": st_ds,
+                            "start_ns": t_req_start,
+                            "end_ns": t_req_end,
+                        }
+                    )
             for k in range(s, e):
                 dropped_scans.append(
                     {
@@ -587,19 +639,7 @@ def audit_and_segment_dataset(
                 )
             continue
 
-        t_req_start = int(lidar.scan_timestamps_ns[s])
-        t_req_end = int(scan_ends_ns[e - 1])
-        imu_first = max(
-            0, int(np.searchsorted(imu_aligned_ns, t_req_start, side="right")) - 1
-        )
-        imu_stop = min(
-            n_imu, int(np.searchsorted(imu_aligned_ns, t_req_end, side="left")) + 1
-        )
-        if (
-            imu_stop - imu_first < 2
-            or int(imu_aligned_ns[imu_first]) > t_req_start
-            or int(imu_aligned_ns[imu_stop - 1]) < t_req_end
-        ):
+        if not imu_bracket_ok:
             for k in range(s, e):
                 dropped_scans.append(
                     {
@@ -673,7 +713,10 @@ def audit_and_segment_dataset(
         ),
         "split_events": split_events,
         "dropped_scans": dropped_scans,
+        "scan_jitter_overlap_count": int(jitter_overlap_count),
+        "max_scan_jitter_overlap_ms": round(float(max_jitter_overlap_ms), 4),
         "segments": segments_out,
+        "static_anchors": static_anchors_out,
     }
 
 
@@ -867,6 +910,7 @@ def prepare_dual_segmented_inputs(
     max_sync_ns = int(round(config.max_sync_dt_ms * 1e6))
     session_reports: list[dict[str, Any]] = []
     dual_segments: list[dict[str, Any]] = []
+    dual_static_anchors: list[dict[str, Any]] = []
     all_dropped: list[dict[str, Any]] = []
     reason_totals: Counter[str] = Counter()
 
@@ -874,6 +918,7 @@ def prepare_dual_segmented_inputs(
     total_scans_b = 0
     retained_scans_a = 0
     retained_scans_b = 0
+    static_dir = output_dir / "static_anchors"
 
     for idx, (in_a, in_b) in enumerate(zip(inputs_a, inputs_b)):
         label = (
@@ -881,99 +926,226 @@ def prepare_dual_segmented_inputs(
             if source_labels and idx < len(source_labels)
             else f"dual_{idx:02d}"
         )
-        raw_a, man_a = load_unvalidated_dataset(
-            in_a,
-            input_type=input_type,
-            lidar_topic=lidar_topic_a,
-            imu_topic=imu_topic,
-            scan_lines=scan_lines_a,
-            core_record_ingress=core_record_ingress,
-        )
-        raw_b, man_b = load_unvalidated_dataset(
-            in_b,
-            input_type=input_type,
-            lidar_topic=lidar_topic_b,
-            imu_topic=imu_topic,
-            scan_lines=scan_lines_b,
-            core_record_ingress=core_record_ingress,
-        )
-        audit_a = audit_and_segment_dataset(
-            raw_a, source_label=f"{label}_a", config=config, parent_manifest=man_a
-        )
-        audit_b = audit_and_segment_dataset(
-            raw_b, source_label=f"{label}_b", config=config, parent_manifest=man_b
-        )
-        total_scans_a += audit_a["total_source_scans"]
-        total_scans_b += audit_b["total_source_scans"]
-        all_dropped.extend(audit_a["dropped_scans"])
-        all_dropped.extend(audit_b["dropped_scans"])
-        reason_totals.update(audit_a["dropped_reason_counts"])
-        reason_totals.update(audit_b["dropped_reason_counts"])
+        with tempfile.TemporaryDirectory(prefix="dual-seg-spool-") as tmp_spool:
+            spool_root = Path(tmp_spool)
+            raw_a, man_a = load_unvalidated_dataset(
+                in_a,
+                input_type=input_type,
+                lidar_topic=lidar_topic_a,
+                imu_topic=imu_topic,
+                scan_lines=scan_lines_a,
+                core_record_ingress=core_record_ingress,
+            )
+            audit_a = audit_and_segment_dataset(
+                raw_a, source_label=f"{label}_a", config=config, parent_manifest=man_a
+            )
+            del raw_a
+            gc.collect()
 
-        # Intersect clean continuous segments of A and B in aligned physical time
-        sess_segments: list[dict[str, Any]] = []
-        for seg_a in audit_a["segments"]:
-            ds_a: CanonicalDataset = seg_a["dataset"]
-            t_a = ds_a.lidar.scan_timestamps_ns
-            for seg_b in audit_b["segments"]:
-                ds_b: CanonicalDataset = seg_b["dataset"]
-                t_b = ds_b.lidar.scan_timestamps_ns
-                ov_start = max(int(t_a[0]), int(t_b[0]))
-                ov_end = min(int(t_a[-1]), int(t_b[-1]))
-                if (ov_end - ov_start) * 1e-9 < config.min_segment_duration_s:
-                    continue
-
-                ma = (t_a >= ov_start) & (t_a <= ov_end)
-                mb = (t_b >= ov_start) & (t_b <= ov_end)
-                ia = np.flatnonzero(ma)
-                ib = np.flatnonzero(mb)
-                if (
-                    len(ia) < config.min_segment_scans
-                    or len(ib) < config.min_segment_scans
-                ):
-                    continue
-
-                sa0, sa1 = int(ia[0]), int(ia[-1]) + 1
-                sb0, sb1 = int(ib[0]), int(ib[-1]) + 1
-                ta_sub = t_a[sa0:sa1]
-                tb_sub = t_b[sb0:sb1]
-                # Check synchronization pairing ratio inside the intersected segment
-                pos = np.searchsorted(tb_sub, ta_sub)
-                dts = []
-                for k_i, p in enumerate(pos):
-                    cand = []
-                    if p < len(tb_sub):
-                        cand.append(abs(int(tb_sub[p]) - int(ta_sub[k_i])))
-                    if p > 0:
-                        cand.append(abs(int(tb_sub[p - 1]) - int(ta_sub[k_i])))
-                    if cand:
-                        dts.append(min(cand))
-                dts_arr = np.asarray(dts, dtype=np.int64)
-                sync_ratio = (
-                    float(np.mean(dts_arr <= max_sync_ns)) if len(dts_arr) else 0.0
-                )
-                sync_dt_p95_ms = (
-                    float(np.percentile(dts_arr, 95) * 1e-6) if len(dts_arr) else 999.0
-                )
-
-                def _sub_imu(
-                    ds: CanonicalDataset, t_lo: int, t_hi_scan_end: int
-                ) -> tuple[int, int]:
-                    h_ns = replay_hard_offset_ns(ds)
-                    it = ds.imu.timestamps_ns.astype(np.int64) - int(h_ns)
-                    i0 = max(0, int(np.searchsorted(it, t_lo, side="right")) - 1)
-                    i1 = min(
-                        len(it),
-                        int(np.searchsorted(it, t_hi_scan_end, side="left")) + 1,
+            # Spool large sensor-A segments before loading B to avoid 2x RAM OOM
+            spooled_a = audit_a["retained_in_segments_points"] > 20_000_000
+            if spooled_a:
+                for si, seg_a in enumerate(audit_a["segments"]):
+                    ds_a_tmp: CanonicalDataset = seg_a["dataset"]
+                    seg_a["_scan_t"] = ds_a_tmp.lidar.scan_timestamps_ns.copy()
+                    seg_a["_tmp_manifest"] = write_dataset(
+                        ds_a_tmp, spool_root / f"seg_a_{si}"
                     )
-                    return i0, i1
+                    seg_a["dataset"] = None
+                for si, st_a in enumerate(audit_a.get("static_anchors", [])):
+                    st_ds_tmp: CanonicalDataset = st_a["dataset"]
+                    st_a["_scan_t"] = st_ds_tmp.lidar.scan_timestamps_ns.copy()
+                    st_a["_tmp_manifest"] = write_dataset(
+                        st_ds_tmp, spool_root / f"st_a_{si}"
+                    )
+                    st_a["dataset"] = None
+                gc.collect()
 
+            raw_b, man_b = load_unvalidated_dataset(
+                in_b,
+                input_type=input_type,
+                lidar_topic=lidar_topic_b,
+                imu_topic=imu_topic,
+                scan_lines=scan_lines_b,
+                core_record_ingress=core_record_ingress,
+            )
+            audit_b = audit_and_segment_dataset(
+                raw_b, source_label=f"{label}_b", config=config, parent_manifest=man_b
+            )
+            del raw_b
+            gc.collect()
+
+            total_scans_a += audit_a["total_source_scans"]
+            total_scans_b += audit_b["total_source_scans"]
+            all_dropped.extend(audit_a["dropped_scans"])
+            all_dropped.extend(audit_b["dropped_scans"])
+            reason_totals.update(audit_a["dropped_reason_counts"])
+            reason_totals.update(audit_b["dropped_reason_counts"])
+
+            def _sub_imu(
+                ds: CanonicalDataset, t_lo: int, t_hi_scan_end: int
+            ) -> tuple[int, int]:
+                h_ns = replay_hard_offset_ns(ds)
+                it = ds.imu.timestamps_ns.astype(np.int64) - int(h_ns)
+                i0 = max(0, int(np.searchsorted(it, t_lo, side="right")) - 1)
+                i1 = min(
+                    len(it),
+                    int(np.searchsorted(it, t_hi_scan_end, side="left")) + 1,
+                )
+                return i0, i1
+
+            # Intersect clean continuous segments of A and B in aligned physical time
+            pending_pairs: list[dict[str, Any]] = []
+            sess_segments: list[dict[str, Any]] = []
+            for seg_a in audit_a["segments"]:
+                t_a = (
+                    seg_a["_scan_t"]
+                    if seg_a.get("dataset") is None
+                    else seg_a["dataset"].lidar.scan_timestamps_ns
+                )
+                for seg_b in audit_b["segments"]:
+                    ds_b: CanonicalDataset = seg_b["dataset"]
+                    t_b = ds_b.lidar.scan_timestamps_ns
+                    ov_start = max(int(t_a[0]), int(t_b[0]))
+                    ov_end = min(int(t_a[-1]), int(t_b[-1]))
+                    if (ov_end - ov_start) * 1e-9 < config.min_segment_duration_s:
+                        continue
+
+                    ma = (t_a >= ov_start) & (t_a <= ov_end)
+                    mb = (t_b >= ov_start) & (t_b <= ov_end)
+                    ia = np.flatnonzero(ma)
+                    ib = np.flatnonzero(mb)
+                    if (
+                        len(ia) < config.min_segment_scans
+                        or len(ib) < config.min_segment_scans
+                    ):
+                        continue
+
+                    sa0, sa1 = int(ia[0]), int(ia[-1]) + 1
+                    sb0, sb1 = int(ib[0]), int(ib[-1]) + 1
+                    ta_sub = t_a[sa0:sa1]
+                    tb_sub = t_b[sb0:sb1]
+                    pos = np.searchsorted(tb_sub, ta_sub)
+                    dts = []
+                    for k_i, p in enumerate(pos):
+                        cand = []
+                        if p < len(tb_sub):
+                            cand.append(abs(int(tb_sub[p]) - int(ta_sub[k_i])))
+                        if p > 0:
+                            cand.append(abs(int(tb_sub[p - 1]) - int(ta_sub[k_i])))
+                        if cand:
+                            dts.append(min(cand))
+                    dts_arr = np.asarray(dts, dtype=np.int64)
+                    sync_ratio = (
+                        float(np.mean(dts_arr <= max_sync_ns)) if len(dts_arr) else 0.0
+                    )
+                    sync_dt_p95_ms = (
+                        float(np.percentile(dts_arr, 95) * 1e-6)
+                        if len(dts_arr)
+                        else 999.0
+                    )
+
+                    seg_id = (
+                        f"{label}_seg_{len(dual_segments) + len(pending_pairs):02d}"
+                    )
+                    b_end_ns = _scan_end_ns(ds_b.lidar, sb1 - 1)
+                    ib0, ib1 = _sub_imu(ds_b, int(tb_sub[0]), b_end_ns)
+                    sub_b = _slice_dataset(
+                        ds_b,
+                        scan_start_idx=sb0,
+                        scan_end_idx=sb1,
+                        imu_start_idx=ib0,
+                        imu_end_idx=ib1,
+                        segment_meta={
+                            **ds_b.metadata.get("segment", {}),
+                            "dual_segment_id": seg_id,
+                        },
+                    )
+                    scr_b = screen_segment_motion(sub_b, config)
+                    seg_root = segments_dir / seg_id
+                    man_b_out = write_dataset(sub_b, seg_root / "sensor_b" / "dataset")
+                    write_input_contract(sub_b, seg_root / "sensor_b" / "dataset")
+                    retained_scans_b += int(len(sub_b.lidar.scan_timestamps_ns))
+                    pending_pairs.append(
+                        {
+                            "seg_id": seg_id,
+                            "seg_a": seg_a,
+                            "sa0": sa0,
+                            "sa1": sa1,
+                            "man_b_out": man_b_out,
+                            "scr_b": scr_b,
+                            "sync_ratio": sync_ratio,
+                            "sync_dt_p95_ms": sync_dt_p95_ms,
+                        }
+                    )
+
+            # Pair short static-only anchor segments (3-10s) for static L2L & gravity
+            pending_static: list[dict[str, Any]] = []
+            for st_a in audit_a.get("static_anchors", []):
+                t_a = (
+                    st_a["_scan_t"]
+                    if st_a.get("dataset") is None
+                    else st_a["dataset"].lidar.scan_timestamps_ns
+                )
+                for st_b in audit_b.get("static_anchors", []):
+                    ds_b_st: CanonicalDataset = st_b["dataset"]
+                    t_b = ds_b_st.lidar.scan_timestamps_ns
+                    ov_start = max(int(t_a[0]), int(t_b[0]))
+                    ov_end = min(int(t_a[-1]), int(t_b[-1]))
+                    if (ov_end - ov_start) * 1e-9 < 3.0:
+                        continue
+                    ia = np.flatnonzero((t_a >= ov_start) & (t_a <= ov_end))
+                    ib = np.flatnonzero((t_b >= ov_start) & (t_b <= ov_end))
+                    if len(ia) < 25 or len(ib) < 25:
+                        continue
+                    sa0, sa1 = int(ia[0]), int(ia[-1]) + 1
+                    sb0, sb1 = int(ib[0]), int(ib[-1]) + 1
+                    st_id = f"{label}_static_{len(dual_static_anchors) + len(pending_static):02d}"
+                    ib0, ib1 = _sub_imu(
+                        ds_b_st, int(t_b[sb0]), _scan_end_ns(ds_b_st.lidar, sb1 - 1)
+                    )
+                    sub_b_st = _slice_dataset(
+                        ds_b_st,
+                        scan_start_idx=sb0,
+                        scan_end_idx=sb1,
+                        imu_start_idx=ib0,
+                        imu_end_idx=ib1,
+                        segment_meta={"dual_static_id": st_id},
+                    )
+                    st_root = static_dir / st_id
+                    man_b_st = write_dataset(sub_b_st, st_root / "sensor_b" / "dataset")
+                    pending_static.append(
+                        {
+                            "st_id": st_id,
+                            "st_a": st_a,
+                            "sa0": sa0,
+                            "sa1": sa1,
+                            "man_b_st": man_b_st,
+                        }
+                    )
+
+            # Release sensor B from RAM before slicing/writing sensor A
+            if spooled_a:
+                audit_b["segments"] = []
+                audit_b["static_anchors"] = []
+                gc.collect()
+
+            loaded_tmp_cache: dict[Path, CanonicalDataset] = {}
+
+            def _resolve_seg_ds(seg_entry: dict[str, Any]) -> CanonicalDataset:
+                if seg_entry.get("dataset") is not None:
+                    return seg_entry["dataset"]
+                mp = Path(seg_entry["_tmp_manifest"])
+                if mp not in loaded_tmp_cache:
+                    loaded_tmp_cache[mp] = load_dataset(mp, verify_hashes=False)
+                return loaded_tmp_cache[mp]
+
+            for item in pending_pairs:
+                ds_a = _resolve_seg_ds(item["seg_a"])
+                sa0, sa1 = item["sa0"], item["sa1"]
+                ta_sub = ds_a.lidar.scan_timestamps_ns[sa0:sa1]
                 a_end_ns = _scan_end_ns(ds_a.lidar, sa1 - 1)
-                b_end_ns = _scan_end_ns(ds_b.lidar, sb1 - 1)
                 ia0, ia1 = _sub_imu(ds_a, int(ta_sub[0]), a_end_ns)
-                ib0, ib1 = _sub_imu(ds_b, int(tb_sub[0]), b_end_ns)
-                seg_id = f"{label}_seg_{len(dual_segments):02d}"
-
                 sub_a = _slice_dataset(
                     ds_a,
                     scan_start_idx=sa0,
@@ -982,47 +1154,32 @@ def prepare_dual_segmented_inputs(
                     imu_end_idx=ia1,
                     segment_meta={
                         **ds_a.metadata.get("segment", {}),
-                        "dual_segment_id": seg_id,
-                    },
-                )
-                sub_b = _slice_dataset(
-                    ds_b,
-                    scan_start_idx=sb0,
-                    scan_end_idx=sb1,
-                    imu_start_idx=ib0,
-                    imu_end_idx=ib1,
-                    segment_meta={
-                        **ds_b.metadata.get("segment", {}),
-                        "dual_segment_id": seg_id,
+                        "dual_segment_id": item["seg_id"],
                     },
                 )
                 scr_a = screen_segment_motion(sub_a, config)
-                scr_b = screen_segment_motion(sub_b, config)
+                scr_b = item["scr_b"]
                 reasons = list(
                     dict.fromkeys(scr_a["skip_reasons"] + scr_b["skip_reasons"])
                 )
-                if sync_ratio < config.min_sync_pair_ratio:
+                if item["sync_ratio"] < config.min_sync_pair_ratio:
                     reasons.append(
-                        f"low_dual_sync_ratio({sync_ratio:.3f}<{config.min_sync_pair_ratio:.2f})"
+                        f"low_dual_sync_ratio({item['sync_ratio']:.3f}<{config.min_sync_pair_ratio:.2f})"
                     )
                 eligible = len(reasons) == 0
 
-                seg_root = segments_dir / seg_id
+                seg_root = segments_dir / item["seg_id"]
                 man_a_out = write_dataset(sub_a, seg_root / "sensor_a" / "dataset")
-                man_b_out = write_dataset(sub_b, seg_root / "sensor_b" / "dataset")
                 write_input_contract(sub_a, seg_root / "sensor_a" / "dataset")
-                write_input_contract(sub_b, seg_root / "sensor_b" / "dataset")
-
                 retained_scans_a += int(len(sub_a.lidar.scan_timestamps_ns))
-                retained_scans_b += int(len(sub_b.lidar.scan_timestamps_ns))
 
                 entry = {
-                    "segment_id": seg_id,
+                    "segment_id": item["seg_id"],
                     "source_label": label,
                     "dataset_a_manifest": str(man_a_out.resolve()),
-                    "dataset_b_manifest": str(man_b_out.resolve()),
-                    "sync_pair_ratio": round(sync_ratio, 4),
-                    "sync_dt_p95_ms": round(sync_dt_p95_ms, 3),
+                    "dataset_b_manifest": str(item["man_b_out"].resolve()),
+                    "sync_pair_ratio": round(item["sync_ratio"], 4),
+                    "sync_dt_p95_ms": round(item["sync_dt_p95_ms"], 3),
                     "screening": {
                         **scr_a,
                         "sensor_b_scan_count": scr_b["scan_count"],
@@ -1033,11 +1190,48 @@ def prepare_dual_segmented_inputs(
                 dual_segments.append(entry)
                 sess_segments.append(entry)
 
+            for item in pending_static:
+                ds_a_st = _resolve_seg_ds(item["st_a"])
+                sa0, sa1 = item["sa0"], item["sa1"]
+                ia0, ia1 = _sub_imu(
+                    ds_a_st,
+                    int(ds_a_st.lidar.scan_timestamps_ns[sa0]),
+                    _scan_end_ns(ds_a_st.lidar, sa1 - 1),
+                )
+                sub_a_st = _slice_dataset(
+                    ds_a_st,
+                    scan_start_idx=sa0,
+                    scan_end_idx=sa1,
+                    imu_start_idx=ia0,
+                    imu_end_idx=ia1,
+                    segment_meta={"dual_static_id": item["st_id"]},
+                )
+                st_root = static_dir / item["st_id"]
+                man_a_st = write_dataset(sub_a_st, st_root / "sensor_a" / "dataset")
+                dual_static_anchors.append(
+                    {
+                        "segment_id": item["st_id"],
+                        "source_label": label,
+                        "dataset_a_manifest": str(man_a_st.resolve()),
+                        "dataset_b_manifest": str(item["man_b_st"].resolve()),
+                    }
+                )
+            loaded_tmp_cache.clear()
+            gc.collect()
+
         session_reports.append(
             {
                 "source_label": label,
-                "sensor_a": {k: v for k, v in audit_a.items() if k != "segments"},
-                "sensor_b": {k: v for k, v in audit_b.items() if k != "segments"},
+                "sensor_a": {
+                    k: v
+                    for k, v in audit_a.items()
+                    if k not in {"segments", "static_anchors"}
+                },
+                "sensor_b": {
+                    k: v
+                    for k, v in audit_b.items()
+                    if k not in {"segments", "static_anchors"}
+                },
                 "segments": sess_segments,
             }
         )
@@ -1047,6 +1241,7 @@ def prepare_dual_segmented_inputs(
         "config": asdict(config),
         "sessions": session_reports,
         "segments": dual_segments,
+        "static_anchors": dual_static_anchors,
         "data_accounting": {
             "session_count": len(session_reports),
             "segment_count": len(dual_segments),
@@ -1109,152 +1304,204 @@ def prepare_multi_segmented_inputs(
             if source_labels and sess_idx < len(source_labels)
             else f"rig_{sess_idx:02d}"
         )
-        audits: dict[str, dict[str, Any]] = {}
-        for s in sensors:
-            lbl = str(s["label"])
-            raw_ds, man_p = load_unvalidated_dataset(
-                s["inputs"][sess_idx],
-                input_type=input_type,
-                lidar_topic=str(s["lidar_topic"]),
-                imu_topic=imu_topic,
-                scan_lines=int(s["scan_lines"]),
-                core_record_ingress=core_record_ingress,
-            )
-            aud = audit_and_segment_dataset(
-                raw_ds,
-                source_label=f"{sess_label}_{lbl}",
-                config=config,
-                parent_manifest=man_p,
-            )
-            audits[lbl] = aud
-            total_scans_by_sensor[lbl] += aud["total_source_scans"]
-            all_dropped.extend(aud["dropped_scans"])
-            reason_totals.update(aud["dropped_reason_counts"])
+        with tempfile.TemporaryDirectory(prefix="multi-seg-spool-") as tmp_spool:
+            spool_root = Path(tmp_spool)
+            audits: dict[str, dict[str, Any]] = {}
+            for s in sensors:
+                lbl = str(s["label"])
+                raw_ds, man_p = load_unvalidated_dataset(
+                    s["inputs"][sess_idx],
+                    input_type=input_type,
+                    lidar_topic=str(s["lidar_topic"]),
+                    imu_topic=imu_topic,
+                    scan_lines=int(s["scan_lines"]),
+                    core_record_ingress=core_record_ingress,
+                )
+                aud = audit_and_segment_dataset(
+                    raw_ds,
+                    source_label=f"{sess_label}_{lbl}",
+                    config=config,
+                    parent_manifest=man_p,
+                )
+                del raw_ds
+                gc.collect()
+                if aud["retained_in_segments_points"] > 20_000_000:
+                    for si, seg_i in enumerate(aud["segments"]):
+                        ds_tmp: CanonicalDataset = seg_i["dataset"]
+                        seg_i["_scan_t"] = ds_tmp.lidar.scan_timestamps_ns.copy()
+                        seg_i["_tmp_manifest"] = write_dataset(
+                            ds_tmp, spool_root / f"{lbl}_{si}"
+                        )
+                        seg_i["dataset"] = None
+                    gc.collect()
+                audits[lbl] = aud
+                total_scans_by_sensor[lbl] += aud["total_source_scans"]
+                all_dropped.extend(aud["dropped_scans"])
+                reason_totals.update(aud["dropped_reason_counts"])
 
-        # Intersect clean continuous segments across all K sensors
-        ref_lbl = str(sensors[0]["label"])
-        other_lbls = [str(s["label"]) for s in sensors[1:]]
-        from itertools import product
+            ref_lbl = str(sensors[0]["label"])
+            other_lbls = [str(s["label"]) for s in sensors[1:]]
+            from itertools import product
 
-        combo_lists = [audits[str(s["label"])]["segments"] for s in sensors]
-        sess_segs: list[dict[str, Any]] = []
-        for combo in product(*combo_lists):
-            t_starts = [
-                int(seg["dataset"].lidar.scan_timestamps_ns[0]) for seg in combo
-            ]
-            t_ends = [int(seg["dataset"].lidar.scan_timestamps_ns[-1]) for seg in combo]
-            ov_start = max(t_starts)
-            ov_end = min(t_ends)
-            if (ov_end - ov_start) * 1e-9 < config.min_segment_duration_s:
-                continue
-
-            sliced_by_lbl: dict[str, CanonicalDataset] = {}
-            scr_by_lbl: dict[str, dict[str, Any]] = {}
-            sync_ratios: list[float] = []
-            short_skip = False
-            ref_t_sub = None
-            for s_meta, seg in zip(sensors, combo):
-                lbl = str(s_meta["label"])
-                ds_full: CanonicalDataset = seg["dataset"]
-                t_all = ds_full.lidar.scan_timestamps_ns
-                idx_m = np.flatnonzero((t_all >= ov_start) & (t_all <= ov_end))
-                if len(idx_m) < config.min_segment_scans:
-                    short_skip = True
-                    break
-                s0, s1 = int(idx_m[0]), int(idx_m[-1]) + 1
-                t_sub = t_all[s0:s1]
-                if lbl == ref_lbl:
-                    ref_t_sub = t_sub
-                elif ref_t_sub is not None:
-                    pos = np.searchsorted(t_sub, ref_t_sub)
-                    dts = []
-                    for ki, p_i in enumerate(pos):
-                        cand = []
-                        if p_i < len(t_sub):
-                            cand.append(abs(int(t_sub[p_i]) - int(ref_t_sub[ki])))
-                        if p_i > 0:
-                            cand.append(abs(int(t_sub[p_i - 1]) - int(ref_t_sub[ki])))
-                        if cand:
-                            dts.append(min(cand))
-                    dts_arr = np.asarray(dts, dtype=np.int64)
-                    sync_ratios.append(
-                        float(np.mean(dts_arr <= max_sync_ns)) if len(dts_arr) else 0.0
+            combo_lists = [audits[str(s["label"])]["segments"] for s in sensors]
+            sess_segs: list[dict[str, Any]] = []
+            for combo in product(*combo_lists):
+                t_starts = [
+                    int(
+                        (
+                            seg["_scan_t"]
+                            if seg.get("dataset") is None
+                            else seg["dataset"].lidar.scan_timestamps_ns
+                        )[0]
                     )
+                    for seg in combo
+                ]
+                t_ends = [
+                    int(
+                        (
+                            seg["_scan_t"]
+                            if seg.get("dataset") is None
+                            else seg["dataset"].lidar.scan_timestamps_ns
+                        )[-1]
+                    )
+                    for seg in combo
+                ]
+                ov_start = max(t_starts)
+                ov_end = min(t_ends)
+                if (ov_end - ov_start) * 1e-9 < config.min_segment_duration_s:
+                    continue
 
-                h_ns = replay_hard_offset_ns(ds_full)
-                it = ds_full.imu.timestamps_ns.astype(np.int64) - int(h_ns)
-                end_ns = _scan_end_ns(ds_full.lidar, s1 - 1)
-                i0 = max(0, int(np.searchsorted(it, int(t_sub[0]), side="right")) - 1)
-                i1 = min(len(it), int(np.searchsorted(it, end_ns, side="left")) + 1)
-                sub_ds = _slice_dataset(
-                    ds_full,
-                    scan_start_idx=s0,
-                    scan_end_idx=s1,
-                    imu_start_idx=i0,
-                    imu_end_idx=i1,
-                    segment_meta={
-                        **ds_full.metadata.get("segment", {}),
-                        "multi_segment_id": f"{sess_label}_seg_{len(multi_segments):02d}",
+                slice_bounds: list[tuple[str, dict[str, Any], int, int]] = []
+                sync_ratios: list[float] = []
+                short_skip = False
+                ref_t_sub = None
+                for s_meta, seg in zip(sensors, combo):
+                    lbl = str(s_meta["label"])
+                    t_all = (
+                        seg["_scan_t"]
+                        if seg.get("dataset") is None
+                        else seg["dataset"].lidar.scan_timestamps_ns
+                    )
+                    idx_m = np.flatnonzero((t_all >= ov_start) & (t_all <= ov_end))
+                    if len(idx_m) < config.min_segment_scans:
+                        short_skip = True
+                        break
+                    s0, s1 = int(idx_m[0]), int(idx_m[-1]) + 1
+                    t_sub = t_all[s0:s1]
+                    if lbl == ref_lbl:
+                        ref_t_sub = t_sub
+                    elif ref_t_sub is not None:
+                        pos = np.searchsorted(t_sub, ref_t_sub)
+                        dts = []
+                        for ki, p_i in enumerate(pos):
+                            cand = []
+                            if p_i < len(t_sub):
+                                cand.append(abs(int(t_sub[p_i]) - int(ref_t_sub[ki])))
+                            if p_i > 0:
+                                cand.append(
+                                    abs(int(t_sub[p_i - 1]) - int(ref_t_sub[ki]))
+                                )
+                            if cand:
+                                dts.append(min(cand))
+                        dts_arr = np.asarray(dts, dtype=np.int64)
+                        sync_ratios.append(
+                            float(np.mean(dts_arr <= max_sync_ns))
+                            if len(dts_arr)
+                            else 0.0
+                        )
+                    slice_bounds.append((lbl, seg, s0, s1))
+
+                if short_skip:
+                    continue
+
+                seg_id = f"{sess_label}_seg_{len(multi_segments):02d}"
+                seg_root = segments_dir / seg_id
+                manifests: dict[str, str] = {}
+                scr_by_lbl: dict[str, dict[str, Any]] = {}
+                for lbl, seg, s0, s1 in slice_bounds:
+                    ds_full = (
+                        seg["dataset"]
+                        if seg.get("dataset") is not None
+                        else load_dataset(
+                            Path(seg["_tmp_manifest"]), verify_hashes=False
+                        )
+                    )
+                    t_sub = ds_full.lidar.scan_timestamps_ns[s0:s1]
+                    h_ns = replay_hard_offset_ns(ds_full)
+                    it = ds_full.imu.timestamps_ns.astype(np.int64) - int(h_ns)
+                    end_ns = _scan_end_ns(ds_full.lidar, s1 - 1)
+                    i0 = max(
+                        0, int(np.searchsorted(it, int(t_sub[0]), side="right")) - 1
+                    )
+                    i1 = min(len(it), int(np.searchsorted(it, end_ns, side="left")) + 1)
+                    sub_ds = _slice_dataset(
+                        ds_full,
+                        scan_start_idx=s0,
+                        scan_end_idx=s1,
+                        imu_start_idx=i0,
+                        imu_end_idx=i1,
+                        segment_meta={
+                            **ds_full.metadata.get("segment", {}),
+                            "multi_segment_id": seg_id,
+                        },
+                    )
+                    scr_by_lbl[lbl] = screen_segment_motion(sub_ds, config)
+                    ds_dir = seg_root / lbl / "dataset"
+                    man_out = write_dataset(sub_ds, ds_dir)
+                    write_input_contract(sub_ds, ds_dir)
+                    manifests[lbl] = str(man_out.resolve())
+                    retained_scans_by_sensor[lbl] += int(
+                        len(sub_ds.lidar.scan_timestamps_ns)
+                    )
+                    if seg.get("dataset") is None:
+                        del ds_full
+                    del sub_ds
+                    gc.collect()
+
+                reasons = list(
+                    dict.fromkeys(
+                        r for scr in scr_by_lbl.values() for r in scr["skip_reasons"]
+                    )
+                )
+                min_sync = min(sync_ratios) if sync_ratios else 1.0
+                if other_lbls and min_sync < config.min_sync_pair_ratio:
+                    reasons.append(
+                        f"low_multi_sync_ratio({min_sync:.3f}<{config.min_sync_pair_ratio:.2f})"
+                    )
+                eligible = len(reasons) == 0
+
+                ref_scr = scr_by_lbl[ref_lbl]
+                entry = {
+                    "segment_id": seg_id,
+                    "source_label": sess_label,
+                    "sensor_manifests": manifests,
+                    "sync_pair_ratio": round(min_sync, 4),
+                    "screening": {
+                        **ref_scr,
+                        "per_sensor_scan_counts": {
+                            lbl: scr_by_lbl[lbl]["scan_count"] for lbl in scr_by_lbl
+                        },
+                        "eligible": eligible,
+                        "skip_reasons": reasons,
                     },
-                )
-                sliced_by_lbl[lbl] = sub_ds
-                scr_by_lbl[lbl] = screen_segment_motion(sub_ds, config)
+                }
+                multi_segments.append(entry)
+                sess_segs.append(entry)
 
-            if short_skip:
-                continue
-
-            seg_id = f"{sess_label}_seg_{len(multi_segments):02d}"
-            reasons = list(
-                dict.fromkeys(
-                    r for scr in scr_by_lbl.values() for r in scr["skip_reasons"]
-                )
+            session_reports.append(
+                {
+                    "source_label": sess_label,
+                    "sensors": {
+                        lbl: {
+                            k: v
+                            for k, v in aud.items()
+                            if k not in {"segments", "static_anchors"}
+                        }
+                        for lbl, aud in audits.items()
+                    },
+                    "segments": sess_segs,
+                }
             )
-            min_sync = min(sync_ratios) if sync_ratios else 1.0
-            if other_lbls and min_sync < config.min_sync_pair_ratio:
-                reasons.append(
-                    f"low_multi_sync_ratio({min_sync:.3f}<{config.min_sync_pair_ratio:.2f})"
-                )
-            eligible = len(reasons) == 0
-
-            seg_root = segments_dir / seg_id
-            manifests: dict[str, str] = {}
-            for lbl, sub_ds in sliced_by_lbl.items():
-                ds_dir = seg_root / lbl / "dataset"
-                man_out = write_dataset(sub_ds, ds_dir)
-                write_input_contract(sub_ds, ds_dir)
-                manifests[lbl] = str(man_out.resolve())
-                retained_scans_by_sensor[lbl] += int(
-                    len(sub_ds.lidar.scan_timestamps_ns)
-                )
-
-            ref_scr = scr_by_lbl[ref_lbl]
-            entry = {
-                "segment_id": seg_id,
-                "source_label": sess_label,
-                "sensor_manifests": manifests,
-                "sync_pair_ratio": round(min_sync, 4),
-                "screening": {
-                    **ref_scr,
-                    "per_sensor_scan_counts": {
-                        lbl: scr_by_lbl[lbl]["scan_count"] for lbl in scr_by_lbl
-                    },
-                    "eligible": eligible,
-                    "skip_reasons": reasons,
-                },
-            }
-            multi_segments.append(entry)
-            sess_segs.append(entry)
-
-        session_reports.append(
-            {
-                "source_label": sess_label,
-                "sensors": {
-                    lbl: {k: v for k, v in aud.items() if k != "segments"}
-                    for lbl, aud in audits.items()
-                },
-                "segments": sess_segs,
-            }
-        )
 
     covs = {
         lbl: round(

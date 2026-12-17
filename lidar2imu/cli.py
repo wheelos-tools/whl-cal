@@ -29,11 +29,9 @@ from lidar2imu.algorithms.joint_dual_calib import (
 )
 from lidar2imu.algorithms.segmented_calib import (
     SegmentedCalibConfig,
-    run_segmented_calibration,
-)
-from lidar2imu.algorithms.segmented_calib import (
     SegmentedCalibrationConfig,
     calibrate_segments,
+    run_segmented_calibration,
 )
 from lidar2imu.algorithms.segmented_dual_calib import (
     SegmentedDualCalibrationConfig,
@@ -60,8 +58,8 @@ from lidar2imu.evaluation.quality_gates import (
 )
 from lidar2imu.evaluation.segment_diagnostics import (
     SegmentScreeningConfig as DiagnosticSegmentScreeningConfig,
-    screen_segments,
 )
+from lidar2imu.evaluation.segment_diagnostics import screen_segments
 from lidar2imu.reference.gril.identity import REFERENCE
 from lidar2imu.reference.gril.runner import ReferenceRunConfig, run_reference
 from lidar2imu.segmentation import SegmentScreeningConfig, prepare_segmented_inputs
@@ -644,7 +642,11 @@ def _resolve_capture_input_groups(
             continue
         groups.append((raw,))
         if raw.name == "dataset.yaml":
-            lbl = raw.parent.parent.name if raw.parent.name == "dataset" else raw.parent.name
+            lbl = (
+                raw.parent.parent.name
+                if raw.parent.name == "dataset"
+                else raw.parent.name
+            )
         else:
             lbl = raw.stem
         labels.append(lbl)
@@ -741,21 +743,15 @@ def _calibrate_segmented(args: argparse.Namespace) -> None:
         eof_policy=args.eof_policy,
         cleanup_native_input=not args.keep_native_input,
         imu_sensor_height=args.imu_sensor_height,
-        normalize_butterworth_gain=(
-            True if args.normalize_butterworth_gain else None
-        ),
+        normalize_butterworth_gain=(True if args.normalize_butterworth_gain else None),
         world_frame_gravity_in_acc_cost=(
             True if args.world_frame_gravity_in_acc_cost else None
         ),
-        ground_plane_imu_to_ground=(
-            True if args.ground_plane_imu_to_ground else None
-        ),
+        ground_plane_imu_to_ground=(True if args.ground_plane_imu_to_ground else None),
         use_imu_angular_in_acc_cost=(
             True if args.use_imu_angular_in_acc_cost else None
         ),
-        skip_secondary_acc_norm=(
-            True if args.skip_secondary_acc_norm else None
-        ),
+        skip_secondary_acc_norm=(True if args.skip_secondary_acc_norm else None),
         acc_bias_bound_m_s2=args.acc_bias_bound_m_s2,
         max_xcorr_lag_s=args.max_xcorr_lag_s,
         max_time_lag_2_s=args.max_time_lag_2_s,
@@ -883,6 +879,20 @@ def _calibrate_dual_joint(args: argparse.Namespace) -> None:
                     run_dir_b=Path(parts[3]),
                 )
             )
+        ho_spec = None
+        if args.holdout_segment:
+            hp = [p.strip() for p in args.holdout_segment.split(",")]
+            if len(hp) != 4:
+                raise ValueError(
+                    "--holdout-segment expects DATASET_A,RUN_DIR_A,DATASET_B,RUN_DIR_B"
+                )
+            ho_spec = DualSegmentSpec(
+                segment_id="holdout",
+                dataset_a=Path(hp[0]),
+                run_dir_a=Path(hp[1]),
+                dataset_b=Path(hp[2]),
+                run_dir_b=Path(hp[3]),
+            )
         run_joint_dual_calibration_segmented(
             output_dir=args.output_dir,
             segments=specs,
@@ -892,6 +902,7 @@ def _calibrate_dual_joint(args: argparse.Namespace) -> None:
             config=cfg,
             solver_mode=args.solver_mode,
             share_time_offset=not args.per_segment_time_offset,
+            holdout_segment=ho_spec,
         )
     elif args.input_a and args.input_b:
         if not args.gril_config_a or not args.gril_config_b or not args.executable:
@@ -903,6 +914,46 @@ def _calibrate_dual_joint(args: argparse.Namespace) -> None:
             args.input_a, args.input_type
         )
         groups_b, _ = _resolve_capture_input_groups(args.input_b, args.input_type)
+        gril_overrides = {
+            k: v
+            for k, v in {
+                "imu_sensor_height": args.imu_sensor_height,
+                "max_xcorr_lag_s": args.max_xcorr_lag_s,
+                "max_time_lag_2_s": args.max_time_lag_2_s,
+                "rot_init_max_iters": args.rot_init_max_iters,
+                "use_imu_angular_in_acc_cost": (
+                    True if args.use_imu_angular_in_acc_cost else None
+                ),
+                "skip_secondary_acc_norm": (
+                    True if args.skip_secondary_acc_norm else None
+                ),
+            }.items()
+            if v is not None
+        }
+        ho_groups_a = (
+            _resolve_capture_input_groups(args.holdout_a, args.input_type)[0]
+            if args.holdout_a
+            else None
+        )
+        ho_groups_b = (
+            _resolve_capture_input_groups(args.holdout_b, args.input_type)[0]
+            if args.holdout_b
+            else None
+        )
+        ho_spec = None
+        if args.holdout_segment:
+            hp = [p.strip() for p in args.holdout_segment.split(",")]
+            if len(hp) != 4:
+                raise ValueError(
+                    "--holdout-segment expects DATASET_A,RUN_DIR_A,DATASET_B,RUN_DIR_B"
+                )
+            ho_spec = DualSegmentSpec(
+                segment_id="holdout",
+                dataset_a=Path(hp[0]),
+                run_dir_a=Path(hp[1]),
+                dataset_b=Path(hp[2]),
+                run_dir_b=Path(hp[3]),
+            )
         run_joint_dual_calibration_segmented(
             output_dir=args.output_dir,
             inputs_a=groups_a,
@@ -928,9 +979,20 @@ def _calibrate_dual_joint(args: argparse.Namespace) -> None:
             ahrs_imu_hz=args.ahrs_imu_hz,
             ahrs_dt_mode=args.ahrs_dt_mode,
             odom_ground_mode=args.odom_ground_mode,
+            ikd_rebuild=args.ikd_rebuild,
+            cut_mode=args.cut_mode,
+            min_cut_points=args.min_cut_points,
+            cut_frame_num=args.cut_frame_num,
+            min_effective_features=args.min_effective_features,
+            motion_start_min_speed_mps=args.motion_start_min_speed_mps,
+            motion_start_min_omega_rad_s=args.motion_start_min_omega_rad_s,
+            gril_overrides=gril_overrides or None,
             solver_mode=args.solver_mode,
             share_time_offset=not args.per_segment_time_offset,
             reuse_frontend_runs_dir=args.reuse_frontend_runs,
+            holdout_segment=ho_spec,
+            holdout_inputs_a=ho_groups_a,
+            holdout_inputs_b=ho_groups_b,
         )
     else:
         if (
@@ -955,6 +1017,8 @@ def _calibrate_dual_joint(args: argparse.Namespace) -> None:
             config=cfg,
             save_l2l_feature_debug=args.save_l2l_feature_debug,
         )
+    print(args.output_dir / "calibration_report.html")
+    print(args.output_dir / "customer_summary.yaml")
     print(args.output_dir / "joint_calibration_result.yaml")
     print(args.output_dir / "metrics.yaml")
     if args.save_l2l_feature_debug:
@@ -980,6 +1044,12 @@ def _add_calibrate_dual_joint(subparsers) -> None:
     )
     parser.add_argument("--input-a", type=Path, action="append")
     parser.add_argument("--input-b", type=Path, action="append")
+    parser.add_argument("--holdout-a", type=Path, action="append")
+    parser.add_argument("--holdout-b", type=Path, action="append")
+    parser.add_argument(
+        "--holdout-segment",
+        help="Optional DATASET_A,RUN_DIR_A,DATASET_B,RUN_DIR_B for automatic 5-pillar holdout verification",
+    )
     parser.add_argument(
         "--input-type",
         choices=(*supported_input_types(), "canonical"),
@@ -998,7 +1068,22 @@ def _add_calibrate_dual_joint(subparsers) -> None:
     parser.add_argument("--gril-config-b", type=Path)
     parser.add_argument("--executable", type=Path)
     parser.add_argument("--core-record-ingress", type=Path)
-    parser.add_argument("--min-eligible-duration-s", type=float, default=50.0)
+    parser.add_argument("--min-eligible-duration-s", type=float, default=12.0)
+    parser.add_argument("--ikd-rebuild", choices=("async", "sync"), default="sync")
+    parser.add_argument(
+        "--cut-mode", choices=("equal_count", "equal_time"), default="equal_time"
+    )
+    parser.add_argument("--min-cut-points", type=int, default=80)
+    parser.add_argument("--cut-frame-num", type=int)
+    parser.add_argument("--min-effective-features", type=int, default=30)
+    parser.add_argument("--motion-start-min-speed-mps", type=float, default=0.35)
+    parser.add_argument("--motion-start-min-omega-rad-s", type=float, default=0.02)
+    parser.add_argument("--imu-sensor-height", type=float)
+    parser.add_argument("--max-xcorr-lag-s", type=float)
+    parser.add_argument("--max-time-lag-2-s", type=float)
+    parser.add_argument("--rot-init-max-iters", type=int)
+    parser.add_argument("--use-imu-angular-in-acc-cost", action="store_true")
+    parser.add_argument("--skip-secondary-acc-norm", action="store_true")
     parser.add_argument("--ahrs-imu-hz", type=int, default=100)
     parser.add_argument(
         "--ahrs-dt-mode",
@@ -1014,8 +1099,11 @@ def _add_calibrate_dual_joint(subparsers) -> None:
     parser.add_argument(
         "--solver-mode",
         choices=("preint", "gril"),
-        default="preint",
-        help="Segmented backend estimator: preint (unified SE(3) preintegration) or gril",
+        default="gril",
+        help=(
+            "Segmented backend estimator: gril (default, v2 semantic L2L + "
+            "anisotropic L2I graph) or preint (windowed SE(3) preintegration)"
+        ),
     )
     parser.add_argument("--per-segment-time-offset", action="store_true")
     parser.add_argument("--reuse-frontend-runs", type=Path)
@@ -1105,6 +1193,22 @@ def _calibrate_multi_joint(args: argparse.Namespace) -> None:
                     "inputs": groups,
                 }
             )
+        gril_overrides = {
+            k: v
+            for k, v in {
+                "imu_sensor_height": args.imu_sensor_height,
+                "max_xcorr_lag_s": args.max_xcorr_lag_s,
+                "max_time_lag_2_s": args.max_time_lag_2_s,
+                "rot_init_max_iters": args.rot_init_max_iters,
+                "use_imu_angular_in_acc_cost": (
+                    True if args.use_imu_angular_in_acc_cost else None
+                ),
+                "skip_secondary_acc_norm": (
+                    True if args.skip_secondary_acc_norm else None
+                ),
+            }.items()
+            if v is not None
+        }
         run_joint_multi_calibration_segmented(
             output_dir=args.output_dir,
             sensors_raw=sensors_raw,
@@ -1123,10 +1227,20 @@ def _calibrate_multi_joint(args: argparse.Namespace) -> None:
             ahrs_imu_hz=args.ahrs_imu_hz,
             ahrs_dt_mode=args.ahrs_dt_mode,
             odom_ground_mode=args.odom_ground_mode,
+            ikd_rebuild=args.ikd_rebuild,
+            cut_mode=args.cut_mode,
+            min_cut_points=args.min_cut_points,
+            cut_frame_num=args.cut_frame_num,
+            min_effective_features=args.min_effective_features,
+            motion_start_min_speed_mps=args.motion_start_min_speed_mps,
+            motion_start_min_omega_rad_s=args.motion_start_min_omega_rad_s,
+            gril_overrides=gril_overrides or None,
             reuse_frontend_runs_dir=args.reuse_frontend_runs,
         )
     else:
-        raise ValueError("Provide either --segment or --sensor for calibrate-multi-joint")
+        raise ValueError(
+            "Provide either --segment or --sensor for calibrate-multi-joint"
+        )
     print(args.output_dir / "joint_calibration_result.yaml")
     print(args.output_dir / "metrics.yaml")
 
@@ -1157,7 +1271,22 @@ def _add_calibrate_multi_joint(subparsers) -> None:
     parser.add_argument("--imu-topic", default="/apollo/sensor/gnss/imu")
     parser.add_argument("--executable", type=Path)
     parser.add_argument("--core-record-ingress", type=Path)
-    parser.add_argument("--min-eligible-duration-s", type=float, default=50.0)
+    parser.add_argument("--min-eligible-duration-s", type=float, default=12.0)
+    parser.add_argument("--ikd-rebuild", choices=("async", "sync"), default="sync")
+    parser.add_argument(
+        "--cut-mode", choices=("equal_count", "equal_time"), default="equal_time"
+    )
+    parser.add_argument("--min-cut-points", type=int, default=80)
+    parser.add_argument("--cut-frame-num", type=int)
+    parser.add_argument("--min-effective-features", type=int, default=30)
+    parser.add_argument("--motion-start-min-speed-mps", type=float, default=0.35)
+    parser.add_argument("--motion-start-min-omega-rad-s", type=float, default=0.02)
+    parser.add_argument("--imu-sensor-height", type=float)
+    parser.add_argument("--max-xcorr-lag-s", type=float)
+    parser.add_argument("--max-time-lag-2-s", type=float)
+    parser.add_argument("--rot-init-max-iters", type=int)
+    parser.add_argument("--use-imu-angular-in-acc-cost", action="store_true")
+    parser.add_argument("--skip-secondary-acc-norm", action="store_true")
     parser.add_argument("--ahrs-imu-hz", type=int, default=100)
     parser.add_argument(
         "--ahrs-dt-mode",
@@ -1183,6 +1312,8 @@ def _add_calibrate_multi_joint(subparsers) -> None:
     parser.add_argument("--max-turn-windows", type=int, default=4)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.set_defaults(handler=_calibrate_multi_joint)
+
+
 def _screen_segments(args: argparse.Namespace) -> None:
     initial_r = None
     if args.initial_extrinsic_yaml is not None:
@@ -1361,6 +1492,8 @@ def _add_calibrate_dual_segments(subparsers) -> None:
     parser.add_argument("--deskew-refine", action="store_true")
     parser.add_argument("--skip-loso", action="store_true")
     parser.set_defaults(handler=_calibrate_dual_segments)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Prepare and compare ROS-independent GRIL migration inputs"

@@ -727,6 +727,8 @@ def _integrate_short_imu_trajectory(
     acc_bias: np.ndarray,
     v_imu_start: np.ndarray,
     v_imu_end: np.ndarray,
+    p_imu_obs: np.ndarray | None = None,
+    t_imu_obs: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     mask = (imu_t >= t_start - 0.15) & (imu_t <= t_end + 0.15)
     ts = imu_t[mask]
@@ -758,9 +760,32 @@ def _integrate_short_imu_trajectory(
         vel_spec[k + 1] = vel_spec[k] + 0.5 * (acc_world[k] + acc_world[k + 1]) * dt
     vel_spec -= vel_spec[idx0]
 
-    span = max(1e-3, float(ts[idx1] - ts[idx0]))
-    d_spec = vel_spec[idx1] - vel_spec[idx0]
-    g_eff = (v_imu_end - v_imu_start - d_spec) / span
+    if p_imu_obs is not None and t_imu_obs is not None and len(t_imu_obs) >= 5:
+        pos_spec = np.zeros((n, 3), dtype=np.float64)
+        for k in range(n - 1):
+            dt = float(ts[k + 1] - ts[k])
+            pos_spec[k + 1] = pos_spec[k] + 0.5 * (vel_spec[k] + vel_spec[k + 1]) * dt
+        pos_spec -= pos_spec[idx0]
+        ps_obs = np.column_stack(
+            [np.interp(t_imu_obs, ts, pos_spec[:, ax]) for ax in range(3)]
+        )
+        tau_obs = t_imu_obs - ts[idx0]
+        A_fit = np.column_stack([np.ones_like(tau_obs), tau_obs, 0.5 * (tau_obs**2)])
+        y_fit = p_imu_obs - ps_obs
+        sol_vg, _, _, _ = np.linalg.lstsq(A_fit, y_fit, rcond=None)
+        v0_fit = sol_vg[1]
+        g_eff = sol_vg[2]
+        # Guard against short-baseline degeneracy if gravity norm diverges wildly
+        if 8.5 <= float(np.linalg.norm(g_eff)) <= 11.2:
+            v_imu_start = v0_fit
+        else:
+            span = max(1e-3, float(ts[idx1] - ts[idx0]))
+            d_spec = vel_spec[idx1] - vel_spec[idx0]
+            g_eff = (v_imu_end - v_imu_start - d_spec) / span
+    else:
+        span = max(1e-3, float(ts[idx1] - ts[idx0]))
+        d_spec = vel_spec[idx1] - vel_spec[idx0]
+        g_eff = (v_imu_end - v_imu_start - d_spec) / span
 
     vel = v_imu_start[None, :] + vel_spec + np.outer(ts - ts[idx0], g_eff)
     pos = np.zeros((n, 3), dtype=np.float64)
@@ -1024,6 +1049,26 @@ def evaluate_turn_imu_submap(
     v_I0 = R_LI_a @ (v_L0_local + np.cross(batch_a["lid_w"][i0], T_IL_a))
     v_I1_in_I1 = R_LI_a @ (v_L1_local + np.cross(batch_a["lid_w"][i1], T_IL_a))
     v_I1_in_I0 = R_I0_I1 @ v_I1_in_I1
+    p_seg = batch_a["lid_p"][i0 : i1 + 1]
+    v_seg = batch_a["lid_v"][i0 : i1 + 1]
+    t_seg = lid_t[i0 : i1 + 1]
+    p_disp = float(np.linalg.norm(p_seg[-1] - p_seg[0]))
+    p_from_v = np.zeros_like(p_seg)
+    if len(t_seg) > 1:
+        p_from_v[1:] = np.cumsum(
+            0.5 * (v_seg[:-1] + v_seg[1:]) * np.diff(t_seg)[:, None], axis=0
+        )
+    pv_consistent = (
+        p_disp > 0.3
+        and float(np.max(np.linalg.norm((p_seg - p_seg[0]) - p_from_v, axis=1))) < 0.35
+    )
+    p_imu_obs = None
+    t_imu_obs = None
+    if pv_consistent:
+        R_I0_W = R_LI_a @ batch_a["lid_R"][i0].T
+        p_I_w = p_seg + np.einsum("nij,j->ni", batch_a["lid_R"][i0 : i1 + 1], T_IL_a)
+        p_imu_obs = (p_I_w - p_I_w[0]) @ R_I0_W.T
+        t_imu_obs = t_seg + tau_a
 
     traj = _integrate_short_imu_trajectory(
         access_a.imu_t_s,
@@ -1035,6 +1080,8 @@ def evaluate_turn_imu_submap(
         acc_bias=ba,
         v_imu_start=v_I0,
         v_imu_end=v_I1_in_I0,
+        p_imu_obs=p_imu_obs,
+        t_imu_obs=t_imu_obs,
     )
     total_imu_rot_deg = float(
         np.degrees(np.linalg.norm(traj["rotvec"][-1] - traj["rotvec"][0]))

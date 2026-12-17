@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 import yaml
+
 from common.evaluation import write_table_csv
 from lidar2imu.algorithms.gril.config import load_algorithm_config
 from lidar2imu.algorithms.gril.full_runner import NativeFullRunConfig, run_full_native
@@ -1036,6 +1037,8 @@ def run_segmented_calibration(
         "holdout_evaluations": holdout_evaluations,
         "segment_ledger": ledger_rows,
     }
+
+
 from scipy.optimize import least_squares
 from scipy.signal import savgol_filter
 from scipy.spatial.transform import Rotation as Rot
@@ -1049,9 +1052,11 @@ from lidar2imu.evaluation.quality_gates import (
     _zero_phase_smooth,
     parse_batch_trace_arrays,
 )
+from lidar2imu.evaluation.segment_diagnostics import _FLAT_PC_TYPES
 from lidar2imu.evaluation.segment_diagnostics import (
-    _FLAT_PC_TYPES,
     SegmentScreeningConfig as DiagnosticSegmentScreeningConfig,
+)
+from lidar2imu.evaluation.segment_diagnostics import (
     _discover_inputs,
     _extract_msg_timestamp_s,
     _files_cache_key,
@@ -1115,9 +1120,10 @@ def _filter_scan_xyz(
         else np.zeros(len(pts), dtype=np.float64)
     )
     if len(pts) > max_points:
-        step = max(1, len(pts) // max_points)
-        pts = pts[::step]
-        dts = dts[::step]
+        # Uniform index spacing avoids modulo-32/16 ring aliasing on spinning LiDARs
+        idx = np.linspace(0, len(pts) - 1, max_points, dtype=np.int64)
+        pts = pts[idx]
+        dts = dts[idx]
     return pts, dts
 
 
@@ -1144,73 +1150,50 @@ def _read_segment_scans_and_imu(
 
     for rf in record_files:
         with Record(rf) as rec:
-            raw_reader = getattr(rec._impl, "_reader", None)
-            use_raw = raw_reader is not None and hasattr(raw_reader, "read_messages")
-            iterator = (
-                raw_reader.read_messages(0, 18446744073709551615)
-                if use_raw
-                else rec.read_messages(topics=wanted)
-            )
-            for item in iterator:
-                if use_raw:
-                    topic = str(item.topic)
-                    if topic not in wanted:
+            for topic, payload, type_name, rec_ns in rec.read_raw_messages(
+                topics=wanted
+            ):
+                if topic == lidar_topic and is_flat:
+                    info = parse_flatbuffer_pointcloud(payload, with_points=True)
+                    if not lidar_frame:
+                        lidar_frame = info["frame_id"] or "lidar"
+                    recs = info["records"]
+                    if recs is None or len(recs) == 0:
                         continue
-                    rec_ns = int(item.timestamp)
-                    payload = item.message
-                    if topic == lidar_topic and is_flat:
-                        buf = (
-                            payload
-                            if isinstance(payload, (bytes, bytearray, memoryview))
-                            else bytes(payload)
+                    xyz = np.column_stack([recs["x"], recs["y"], recs["z"]]).astype(
+                        np.float64
+                    )
+                    pt_ns = recs["timestamp"].astype(np.int64)
+                    valid_pt = pt_ns > 0
+                    if np.any(valid_pt):
+                        t_mid = float(np.median(pt_ns[valid_pt]) * 1e-9)
+                        raw_dt = np.clip(
+                            pt_ns.astype(np.float64) * 1e-9 - t_mid, -0.15, 0.15
                         )
-                        info = parse_flatbuffer_pointcloud(buf, with_points=True)
-                        if not lidar_frame:
-                            lidar_frame = info["frame_id"] or "lidar"
-                        recs = info["records"]
-                        if recs is None or len(recs) == 0:
-                            continue
-                        pre_step = max(1, len(recs) // (max_points_per_scan * 3))
-                        if pre_step > 1:
-                            recs = recs[::pre_step]
-                        xyz = np.column_stack([recs["x"], recs["y"], recs["z"]]).astype(
-                            np.float64
-                        )
-                        pt_ns = recs["timestamp"].astype(np.int64)
-                        valid_pt = pt_ns > 0
-                        if np.any(valid_pt):
-                            t_mid = float(np.median(pt_ns[valid_pt]) * 1e-9)
-                            raw_dt = np.clip(
-                                pt_ns.astype(np.float64) * 1e-9 - t_mid, -0.15, 0.15
+                    else:
+                        t_end = (
+                            info["measurement_time_s"]
+                            if info["measurement_time_s"] > 0.0
+                            else (
+                                info["header_timestamp_s"]
+                                if info["header_timestamp_s"] > 0.0
+                                else rec_ns * 1e-9
                             )
-                        else:
-                            t_end = (
-                                info["measurement_time_s"]
-                                if info["measurement_time_s"] > 0.0
-                                else (
-                                    info["header_timestamp_s"]
-                                    if info["header_timestamp_s"] > 0.0
-                                    else rec_ns * 1e-9
-                                )
-                            )
-                            t_mid = t_end - 0.05
-                            raw_dt = np.zeros(len(xyz), dtype=np.float64)
-                        if win_t0 is not None and win_t1 is not None:
-                            if t_mid < win_t0 or t_mid > win_t1:
-                                continue
-                        filtered = _filter_scan_xyz(
-                            xyz, max_points_per_scan, pt_dt=raw_dt
                         )
-                        if filtered is None:
+                        t_mid = t_end - 0.05
+                        raw_dt = np.zeros(len(xyz), dtype=np.float64)
+                    if win_t0 is not None and win_t1 is not None:
+                        if t_mid < win_t0 or t_mid > win_t1:
                             continue
-                        pts, pt_dt = filtered
-                        scans_xyz.append(pts)
-                        scans_pt_dt.append(pt_dt)
-                        scans_t_mid.append(t_mid)
+                    filtered = _filter_scan_xyz(xyz, max_points_per_scan, pt_dt=raw_dt)
+                    if filtered is None:
                         continue
-                    msg = rec.decode_message(topic, payload)
-                else:
-                    topic, msg, rec_ns = item
+                    pts, pt_dt = filtered
+                    scans_xyz.append(pts)
+                    scans_pt_dt.append(pt_dt)
+                    scans_t_mid.append(t_mid)
+                    continue
+                msg = rec.decode_message(topic, payload, type_name)
 
                 if msg is None or isinstance(msg, bytes):
                     continue

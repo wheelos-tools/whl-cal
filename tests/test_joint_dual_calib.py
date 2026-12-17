@@ -369,7 +369,8 @@ class JointDualCalibTests(unittest.TestCase):
         self.assertEqual(gate_bad["verdict"], "needs_more_excitation")
         self.assertFalse(gate_bad["z_cm_observable"])
 
-        # Bidirectional symmetric turns + >=0.5 m/s2 planar accel -> accepted
+        # Bidirectional symmetric turns + >=0.5 m/s2 planar accel (including
+        # heavy-truck peak yaw rate ~0.25 rad/s) -> accepted
         w_two = w_one.copy()
         w_two[(t >= 20.0) & (t <= 27.0), 2] = 0.36
         gate_ok = evaluate_common_mode_excitation_gate(
@@ -378,6 +379,15 @@ class JointDualCalibTests(unittest.TestCase):
         )
         self.assertEqual(gate_ok["verdict"], "accepted")
         self.assertFalse(gate_ok["z_cm_observable"])
+
+        w_truck = np.zeros((len(t), 3), dtype=np.float64)
+        w_truck[(t >= 3.0) & (t <= 11.0), 2] = -0.25
+        w_truck[(t >= 18.0) & (t <= 26.0), 2] = 0.25
+        gate_truck = evaluate_common_mode_excitation_gate(
+            {"lid_t": lid_t, "imu_t": t, "imu_w": w_truck, "imu_a": a_one},
+            healthy_edge,
+        )
+        self.assertEqual(gate_truck["verdict"], "accepted")
 
 
 if __name__ == "__main__":

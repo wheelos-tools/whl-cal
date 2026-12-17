@@ -540,7 +540,14 @@ class SegmentedParadigmTests(unittest.TestCase):
             p = sim["paths"]
             z_cm = 0.5 * float(sim["T_I_A_gt"][2, 3] + sim["T_I_B_gt"][2, 3])
             out_dir = root / "dual_seg_out"
-            # Run two segment specs over the synthetic dual-LiDAR session
+            # Run two segment specs + holdout over the synthetic dual-LiDAR session
+            ho_spec = DualSegmentSpec(
+                segment_id="holdout_00",
+                dataset_a=p["ds_left_front"],
+                run_dir_a=p["run_left_front"],
+                dataset_b=p["ds_right_back"],
+                run_dir_b=p["run_right_back"],
+            )
             report = run_joint_dual_calibration_segmented(
                 output_dir=out_dir,
                 segments=[
@@ -562,11 +569,16 @@ class SegmentedParadigmTests(unittest.TestCase):
                 mode="v2",
                 solver_mode="gril",
                 config=JointCalibrationConfig(z_cm_prior_m=z_cm, max_static_windows=2),
+                holdout_segment=ho_spec,
             )
             self.assertTrue(report["segmented"])
             self.assertEqual(report["solver_mode"], "gril")
             self.assertEqual(report["segment_count"], 2)
+            self.assertIn(
+                report["holdout_validation"]["verdict"], {"accepted", "review_only"}
+            )
             for rel in (
+                "calibration_report.html",
                 "joint_calibration_result.yaml",
                 "calibrated_tf.yaml",
                 "metrics.yaml",
@@ -578,8 +590,16 @@ class SegmentedParadigmTests(unittest.TestCase):
                 "diagnostics/segment_ledger.csv",
                 "diagnostics/analysis_details.yaml",
                 "diagnostics/visualization_index.yaml",
+                "diagnostics/holdout_validation/dual_diagnostics.yaml",
             ):
                 self.assertTrue((out_dir / rel).is_file(), f"missing {rel}")
+            cust = yaml.safe_load((out_dir / "customer_summary.yaml").read_text())
+            self.assertIn("extrinsics_summary", cust)
+            self.assertIn("capture_guidance", cust)
+            self.assertIn("output_layout", cust)
+            self.assertIn("customer_deliverables", cust["output_layout"])
+            html_txt = (out_dir / "calibration_report.html").read_text(encoding="utf-8")
+            self.assertIn("fig1_static_dual_pcd_and_slices.png", html_txt)
 
             # Verify 3-LiDAR unified preintegration + multi-segment pipeline
             # using consistent world-frame LiDAR traces
@@ -792,14 +812,57 @@ class SegmentedParadigmTests(unittest.TestCase):
                 "calibrate-dual-joint",
                 "--segment",
                 "da,ra,db,rb",
+                "--holdout-segment",
+                "hda,hra,hdb,hrb",
+                "--holdout-a",
+                "ha",
+                "--holdout-b",
+                "hb",
                 "--solver-mode",
                 "preint",
+                "--cut-mode",
+                "equal_time",
+                "--min-cut-points",
+                "80",
+                "--min-effective-features",
+                "30",
                 "--output-dir",
                 "out_dual",
             ]
         )
         self.assertEqual(args_dual.segment, ["da,ra,db,rb"])
+        self.assertEqual(args_dual.holdout_segment, "hda,hra,hdb,hrb")
+        self.assertEqual(args_dual.holdout_a, [Path("ha")])
+        self.assertEqual(args_dual.holdout_b, [Path("hb")])
         self.assertEqual(args_dual.solver_mode, "preint")
+        self.assertEqual(args_dual.cut_mode, "equal_time")
+        self.assertEqual(args_dual.min_cut_points, 80)
+        self.assertEqual(args_dual.min_effective_features, 30)
+        self.assertEqual(args_dual.min_eligible_duration_s, 12.0)
+        args_dual_default = parser.parse_args(
+            [
+                "calibrate-dual-joint",
+                "--segment",
+                "da,ra,db,rb",
+                "--output-dir",
+                "out_dual_def",
+            ]
+        )
+        self.assertEqual(args_dual_default.solver_mode, "gril")
+        args_single_default = parser.parse_args(
+            [
+                "calibrate-segmented",
+                "--input",
+                "cap0",
+                "--config",
+                "cfg.yaml",
+                "--executable",
+                "exe",
+                "--output-dir",
+                "out_def",
+            ]
+        )
+        self.assertEqual(args_single_default.solver_mode, "preint")
         args_multi = parser.parse_args(
             [
                 "calibrate-multi-joint",
@@ -810,6 +873,73 @@ class SegmentedParadigmTests(unittest.TestCase):
             ]
         )
         self.assertEqual(args_multi.segment, ["a=da:ra,b=db:rb,c=dc:rc"])
+
+    def test_inter_scan_jitter_overlap_preserved_and_large_overlap_rejected(
+        self,
+    ) -> None:
+        raw = _make_segmented_single_dataset(n_scans=160, inject_anomalies=False)
+        scan_ts = raw.lidar.scan_timestamps_ns.copy()
+        pt_t = raw.lidar.point_time_s.copy()
+        # 100 ms period with 100.7 ms scan end -> 0.7 ms jitter overlap (< 2.0 ms)
+        scan_ts_jit = scan_ts[0] + np.arange(len(scan_ts), dtype=np.int64) * 100_000_000
+        pt_t[:] = np.clip(pt_t * (0.1007 / 0.095), 0.0, 0.1007).astype(np.float32)
+        ds_jit = CanonicalDataset(
+            source_type=raw.source_type,
+            source_files=raw.source_files,
+            lidar_topic=raw.lidar_topic,
+            imu_topic=raw.imu_topic,
+            lidar=LidarBatch(
+                frame_id=raw.lidar.frame_id,
+                scan_timestamps_ns=scan_ts_jit,
+                scan_offsets=raw.lidar.scan_offsets,
+                xyz=raw.lidar.xyz,
+                intensity=raw.lidar.intensity,
+                ring=raw.lidar.ring,
+                point_time_s=pt_t,
+            ),
+            imu=raw.imu,
+        )
+        audit_ok = audit_and_segment_dataset(
+            ds_jit,
+            source_label="jit",
+            config=SegmentScreeningConfig(
+                min_segment_scans=50, min_segment_duration_s=5.0
+            ),
+        )
+        self.assertEqual(audit_ok["dropped_scans_count"], 0)
+        self.assertGreater(audit_ok["scan_jitter_overlap_count"], 50)
+        self.assertEqual(len(audit_ok["segments"]), 1)
+
+        # Inject a 12 ms real overlap on scan 80 (> 2.0 ms tolerance) -> must split
+        scan_ts_big = scan_ts_jit.copy()
+        scan_ts_big[80:] -= 12_000_000
+        ds_big = CanonicalDataset(
+            source_type=raw.source_type,
+            source_files=raw.source_files,
+            lidar_topic=raw.lidar_topic,
+            imu_topic=raw.imu_topic,
+            lidar=LidarBatch(
+                frame_id=raw.lidar.frame_id,
+                scan_timestamps_ns=scan_ts_big,
+                scan_offsets=raw.lidar.scan_offsets,
+                xyz=raw.lidar.xyz,
+                intensity=raw.lidar.intensity,
+                ring=raw.lidar.ring,
+                point_time_s=pt_t,
+            ),
+            imu=raw.imu,
+        )
+        audit_split = audit_and_segment_dataset(
+            ds_big,
+            source_label="big",
+            config=SegmentScreeningConfig(
+                min_segment_scans=50, min_segment_duration_s=5.0
+            ),
+        )
+        self.assertEqual(
+            audit_split["dropped_reason_counts"].get("inter_scan_overlap", 0), 1
+        )
+        self.assertEqual(len(audit_split["segments"]), 2)
 
 
 if __name__ == "__main__":

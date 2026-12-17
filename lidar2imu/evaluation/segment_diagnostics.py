@@ -315,17 +315,39 @@ def _fit_ground_and_vertical_stats(xyz: np.ndarray) -> dict[str, Any]:
 def _inventory_record_channels(
     record_files: list[str],
 ) -> tuple[dict[str, int], dict[str, str]]:
-    from pycyber.record import RecordReader
-
     counts: dict[str, int] = {}
     types: dict[str, str] = {}
     for rf in record_files:
-        reader = RecordReader(str(rf))
-        for ch in reader.get_channellist():
-            cnt = int(reader.get_messagenumber(ch))
-            if cnt > 0:
-                counts[str(ch)] = counts.get(str(ch), 0) + cnt
-                types[str(ch)] = str(reader.get_messagetype(ch))
+        with Record(str(rf)) as record:
+            impl = getattr(record, "_impl", None)
+            raw_reader = getattr(impl, "_py_reader", None)
+            channels = getattr(raw_reader, "channels", None)
+            if isinstance(channels, dict) and channels:
+                for channel, info in channels.items():
+                    count = int(getattr(info, "message_number", 0))
+                    if count > 0:
+                        topic = str(channel)
+                        counts[topic] = counts.get(topic, 0) + count
+                        types[topic] = str(getattr(info, "message_type", ""))
+                continue
+
+            raw_reader = getattr(impl, "_reader", None)
+            if raw_reader is not None and all(
+                callable(getattr(raw_reader, name, None))
+                for name in ("get_channellist", "get_messagenumber", "get_messagetype")
+            ):
+                for channel in raw_reader.get_channellist():
+                    count = int(raw_reader.get_messagenumber(channel))
+                    if count > 0:
+                        topic = str(channel)
+                        counts[topic] = counts.get(topic, 0) + count
+                        types[topic] = str(raw_reader.get_messagetype(channel))
+                continue
+
+            for topic, _, type_name, _ in record.read_raw_messages():
+                counts[topic] = counts.get(topic, 0) + 1
+                if type_name:
+                    types[topic] = type_name
     return counts, types
 
 
@@ -409,53 +431,32 @@ def _extract_segment_signals_from_records(
 
     for rf in record_files:
         with Record(rf) as rec:
-            raw_reader = getattr(rec._impl, "_reader", None)
-            if raw_reader is not None and hasattr(raw_reader, "read_messages"):
-                iterator = raw_reader.read_messages(0, 18446744073709551615)
-                use_raw_pycyber = True
-            else:
-                iterator = rec.read_messages(topics=wanted_topics)
-                use_raw_pycyber = False
-
-            for item in iterator:
-                if use_raw_pycyber:
-                    topic = str(item.topic)
-                    if topic not in wanted_topics:
-                        continue
-                    rec_ns = int(item.timestamp)
-                    payload = item.message
-                    if topic in (lidar_topic, sec_topic) and is_flat_map.get(
-                        topic, False
-                    ):
-                        need_pts = lidar_sample_xyz.get(topic) is None
-                        buf = (
-                            payload
-                            if isinstance(payload, (bytes, bytearray, memoryview))
-                            else bytes(payload)
+            for topic, payload, type_name, rec_ns in rec.read_raw_messages(
+                topics=wanted_topics
+            ):
+                if topic in (lidar_topic, sec_topic) and is_flat_map.get(topic, False):
+                    need_pts = lidar_sample_xyz.get(topic) is None
+                    info = parse_flatbuffer_pointcloud(payload, with_points=need_pts)
+                    t_m = (
+                        info["measurement_time_s"]
+                        if info["measurement_time_s"] > 0.0
+                        else info["header_timestamp_s"]
+                    )
+                    if t_m <= 0.0:
+                        t_m = rec_ns * 1e-9
+                    lidar_times[topic].append(t_m)
+                    if need_pts and info["records"] is not None:
+                        recs = info["records"]
+                        xyz = np.column_stack([recs["x"], recs["y"], recs["z"]]).astype(
+                            np.float64
                         )
-                        info = parse_flatbuffer_pointcloud(buf, with_points=need_pts)
-                        t_m = (
-                            info["measurement_time_s"]
-                            if info["measurement_time_s"] > 0.0
-                            else info["header_timestamp_s"]
+                        pt_ts = recs["timestamp"].astype(np.int64)
+                        lidar_sample_xyz[topic] = xyz
+                        lidar_samples[topic] = _extract_lidar_sample_stats(
+                            xyz, info["frame_id"], pt_ts
                         )
-                        if t_m <= 0.0:
-                            t_m = rec_ns * 1e-9
-                        lidar_times[topic].append(t_m)
-                        if need_pts and info["records"] is not None:
-                            recs = info["records"]
-                            xyz = np.column_stack(
-                                [recs["x"], recs["y"], recs["z"]]
-                            ).astype(np.float64)
-                            pt_ts = recs["timestamp"].astype(np.int64)
-                            lidar_sample_xyz[topic] = xyz
-                            lidar_samples[topic] = _extract_lidar_sample_stats(
-                                xyz, info["frame_id"], pt_ts
-                            )
-                        continue
-                    msg = rec.decode_message(topic, payload)
-                else:
-                    topic, msg, rec_ns = item
+                    continue
+                msg = rec.decode_message(topic, payload, type_name)
 
                 if msg is None or isinstance(msg, bytes):
                     continue

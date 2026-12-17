@@ -396,9 +396,15 @@ plus explicit `z_cm_observable: false` planar nullspace reporting). Pass
   cross-time multi-LiDAR plane BA with LOTO rollback protection.
 
 To calibrate across multiple captures or gap-split segments under the unified
-5-pillar visual paradigm (including explicit dropped-scan ledgers and
+5-pillar visual paradigm (including explicit dropped-scan ledgers, `<=2 ms`
+hardware scan-jitter tolerance, `3–10 s` static-anchor extraction, and
 `imu(dispatch - measurement)` clock drift audit), pass `--segment` or
-`--input-a` / `--input-b` to `calibrate-dual-joint`.
+`--input-a` / `--input-b` to `calibrate-dual-joint`, optionally paired with
+`--holdout-a` / `--holdout-b` or `--holdout-segment` for automatic unseen
+5-pillar holdout verification. Dual-LiDAR segmented calibration defaults to
+`--solver-mode gril` (`v2` 4-channel semantic L2L + anisotropic L2I graph,
+lowest static/loop residual on dual rigs), while `--solver-mode preint` runs
+global multi-segment SE(3) IMU preintegration coupled with healthy L2L edges.
 
 ### Unified segmented single-LiDAR calibration (`prepare-segments` & `calibrate-segmented`)
 
@@ -414,10 +420,11 @@ lidar2imu prepare-segments \
 ```
 
 Then run `calibrate-segmented` on training and holdout captures, choosing either
-the GRIL batch backend (`--solver-mode gril`, default) or the windowed SE(3)
-IMU preintegration backend (`--solver-mode preint`, avoiding 2nd-derivative
-acceleration jitter and Patchwork++ ground bias; pass `--per-segment-time-offset`
-when captures exhibit inter-session IMU clock drift):
+the windowed SE(3) IMU preintegration backend (`--solver-mode preint`, default
+for single-LiDAR segmented calibration, avoiding 2nd-derivative acceleration
+jitter and Patchwork++ ground bias; pass `--per-segment-time-offset` when
+captures exhibit inter-session IMU clock drift) or the GRIL batch baseline
+(`--solver-mode gril`):
 
 ```bash
 lidar2imu calibrate-segmented \
@@ -431,15 +438,14 @@ lidar2imu calibrate-segmented \
   --output-dir outputs/gril/segmented_preint
 ```
 
-Both single-LiDAR (`calibrate-segmented`), dual-LiDAR (`calibrate-dual-joint`),
-and general `1..N` multi-LiDAR (`calibrate-multi-joint`) share the unified
-windowed SE(3) preintegration solver (`--solver-mode preint`, default for
-segmented calibration, with `--solver-mode gril` retained for baseline
-comparison), anomaly-aware segmentation, and `common/evaluation.py` review layout
-(`calibrated_tf.yaml`, `metrics.yaml`, `customer_summary.yaml`,
-`diagnostics/acceptance_report.yaml`, `diagnostics/segment_ledger.csv`,
-`diagnostics/analysis_details.yaml`, `diagnostics/fig1..fig3.png`, and
-`diagnostics/pointclouds/*.pcd`).
+Single-LiDAR (`calibrate-segmented`, default `--solver-mode preint`), dual-LiDAR
+(`calibrate-dual-joint`, default `--solver-mode gril` for `v2` semantic L2L
+graph), and general `1..N` multi-LiDAR (`calibrate-multi-joint`, using the
+windowed SE(3) preintegration solver) share anomaly-aware segmentation and the
+`common/evaluation.py` review layout separating customer deliverables
+(`calibration_report.html`, `customer_summary.yaml`, `calibrated_tf.yaml`,
+`extrinsics/`) from developer/debug artifacts (`metrics.yaml`, `diagnostics/`,
+`train_segments/`, `holdout_segments/`, `dual_segments/`, `runs/`).
 ### Multi-segment screening and segmented calibration (`screen-segments`, `calibrate-segments`)
 
 When a capture cannot be recorded as one continuous figure-8 (for example,
