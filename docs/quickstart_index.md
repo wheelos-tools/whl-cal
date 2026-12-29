@@ -24,4 +24,5 @@ Install options are in the [repository README](../README.md).
 - [LiDAR-to-camera smoke test](lidar2camera_test_quickstart.md)
 - [LiDAR-to-camera nuScenes benchmark](lidar2camera_nuscenes_benchmark.md)
 - [LiDAR-to-IMU runtime containers](../docker/README.md)
+- [Vehicle frame paradigm & chained extrinsic calibration (RFU / center-IMU)](vehicle_frame_and_extrinsic_calibration.md)
 - [Calibration methodology](calibration_methodology.md)

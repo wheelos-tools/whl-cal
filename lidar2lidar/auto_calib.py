@@ -3120,6 +3120,13 @@ def main() -> None:
     with open(output_dir / "metrics.yaml", "w", encoding="utf-8") as file:
         yaml.safe_dump(metrics_output, file, sort_keys=False)
 
+    try:
+        from lidar2lidar.bev_diagnostics import write_l2l_review_html
+
+        write_l2l_review_html(output_dir)
+    except Exception as exc:  # pragma: no cover - review page is non-blocking
+        print(f"Warning: failed to write L2L review HTML: {exc}")
+
     manifest = {
         "record_files": record_files,
         "conf_dir": args.conf_dir,

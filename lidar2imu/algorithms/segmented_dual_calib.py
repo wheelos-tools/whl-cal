@@ -82,6 +82,7 @@ class SegmentedDualCalibrationConfig:
     t_z_prior_a_m: float | None = None
     t_z_prior_b_m: float | None = None
     t_z_prior_sigma_m: float = 0.04
+    imu_height_m: float | None = None
     odom_voxel_m: float = 0.35
     odom_max_points_per_scan: int = 4500
     preint_window_s: float = 1.5
@@ -922,6 +923,11 @@ def _evaluate_dual_static_and_turn_overlays(
         ca_j, cb_j, std_j, walls_j = _strapdown_dual(
             T_I_A_joint, T_I_B_joint, tau_a_joint, tau_b_joint
         )
+        pcd_paths["turn_dual_solo"] = str(
+            write_colored_dual_pcd(
+                ca_s, cb_s, pcd_dir / "turn_dual_solo_imu.pcd"
+            ).resolve()
+        )
         pcd_paths["turn_dual_joint"] = str(
             write_colored_dual_pcd(
                 ca_j, cb_j, pcd_dir / "turn_dual_pure_imu_deskew.pcd"
@@ -1186,7 +1192,11 @@ def _render_dual_diagnostic_figures(
                 label=frame_b,
             )
             ax.set_aspect("equal", adjustable="datalim")
-            std_str = f"σ={std_val:.2f} cm" if std_val is not None else "n/a"
+            std_str = (
+                f"σ={std_val:.2f} cm"
+                if std_val is not None
+                else "unmatched / no shared wall"
+            )
             ax.set_title(f"{title}\n({std_str})")
             ax.set_xlabel("Local I0 X (m)")
             ax.set_ylabel("Local I0 Y (m)")
@@ -1565,17 +1575,69 @@ def _write_dual_review_artifacts(
             f"对齐共线残差 L/R=<b>{cg['left_collinear_x_diff_mm']}/"
             f"{cg['right_collinear_x_diff_mm']} mm</b></p>\n"
         )
+    pcd_rows = [
+        [html.escape(k), f"<code>{html.escape(str(p))}</code>"]
+        for k, p in report.get("pointclouds", {}).items()
+        if p
+    ]
+    pcd_html = ""
+    if pcd_rows:
+        pcd_tbl = _render_html_table(["点云类型", "路径"], pcd_rows)
+        sample_pcds = " ".join(
+            f'"{p}"' for p in report.get("pointclouds", {}).values() if p
+        )
+        pcd_html = (
+            "<details><summary><b>按需查看 3D 融合点云（.pcd）</b></summary>"
+            f"{pcd_tbl}<p><code>cloudcompare {html.escape(sample_pcds)}</code></p>"
+            "</details>"
+        )
+    yaw_1s = float((cm.get("rotation_deg") or [0.0, 0.0, 0.0])[2])
+    xy_1s = max(
+        [float(v) * 100.0 for v in (cm.get("translation_m") or [0.0, 0.0, 0.0])[:2]],
+        default=0.0,
+    )
+    badge_col = (
+        "#1b9e77" if report["verdict"] == "usable_joint_candidate" else "#c28e00"
+    )
+    badge = (
+        f'<span style="background:{badge_col};color:#fff;padding:2px 8px;'
+        f'border-radius:4px;font-size:13px;">{html.escape(report["verdict"])}</span>'
+    )
+    l2i_advice: list[str] = []
+    if report["verdict"] != "usable_joint_candidate":
+        reasons = []
+        if yaw_1s > 0.30:
+            reasons.append(f"共模 Yaw 1σ={yaw_1s:.2f}° (>0.30°)")
+        if xy_1s > 5.0:
+            reasons.append(f"水平杆臂 XY 1σ={xy_1s:.1f} cm (>5 cm)")
+        if report.get("imu_height_anchor") is None:
+            reasons.append("未传入实测高度 --imu-height-m")
+        reason_txt = "、".join(reasons) or "待补充独立动态激励"
+        l2i_advice.append(
+            f"<b>当前状态原因</b>：{reason_txt}。"
+            "<b>建议</b>：补采低速蛇形绕障 + 入弯刹车/出弯加速，将共模 Yaw 1σ 压至 &lt;0.2°。"
+        )
+    if ho_dual:
+        l2i_advice.append(
+            "<b>未见转弯纯 IMU 去畸变效果</b>："
+            f"Solo {ho_dual.get('solo_combined_wall_std_cm')} cm &rarr; "
+            f"Joint <b>{ho_dual.get('joint_combined_wall_std_cm')} cm</b>。"
+        )
+    l2i_advice.append(
+        "<b>L2L 刚体闭环一致性</b>："
+        f"Solo {l2l_c['solo_rot_error_deg']}°/{l2l_c['solo_trans_xy_error_m']}m &rarr; "
+        f"Joint <b>{l2l_c['joint_rot_error_deg']}°/"
+        f"{l2l_c['joint_trans_xy_error_m']}m</b>。"
+    )
+    advice_html = "".join(f"<li>{item}</li>" for item in l2i_advice)
     body = (
-        "<h1>LiDAR2IMU 中心 IMU 双角雷达联合标定评审报告</h1>\n"
-        f"<p>综合结论: <b>{html.escape(report['verdict'])}</b> | "
-        f"L2L一致性: Solo {l2l_c['solo_rot_error_deg']}°/"
-        f"{l2l_c['solo_trans_xy_error_m']}m &rarr; Joint "
-        f"<b>{l2l_c['joint_rot_error_deg']}°/"
-        f"{l2l_c['joint_trans_xy_error_m']}m</b></p>\n"
+        f"<h1>LiDAR2IMU 联合标定诊断与建议 {badge}</h1>\n"
         f"{cg_html}"
-        f"<h2>1. 共模 vs 差模后验 1σ 不确定度</h2>\n{unc_tbl}\n"
-        f"<h2>2. Joint LOSO 留一稳定性</h2>\n{loso_tbl}\n"
-        f"<h2>3. 可视化诊断面板</h2>\n{imgs}"
+        f"<h2>1. 原因定位与建议</h2>\n<ul>{advice_html}</ul>\n"
+        f"<h2>2. 关键诊断图（先看图片，无需先开点云）</h2>\n{imgs}\n"
+        f"<h2>3. 共模 vs 差模后验 1σ 不确定度</h2>\n{unc_tbl}\n"
+        f"<h2>4. Joint LOSO 留一稳定性</h2>\n{loso_tbl}\n"
+        f"<h2>5. 3D 融合点云（按需打开，中间缓存已隔离）</h2>\n{pcd_html}"
     )
     html_path.write_text(
         _render_html_document("LiDAR2IMU Dual-Segment Joint Calibration Review", body)
@@ -1790,6 +1852,50 @@ def calibrate_dual_segments(
     )
 
     # Stage 5: Independent Multi-Dimensional Validation
+    # Optional vertical shift along static ground normal BEFORE writing overlays/PCDs
+    imu_height_anchor: dict[str, Any] | None = None
+    if (
+        cfg.imu_height_m is not None
+        and bundle_a["static_records"]
+        and bundle_b["static_records"]
+    ):
+        ra0, rb0 = bundle_a["static_records"][0], bundle_b["static_records"][0]
+        raw_a0, raw_b0 = _read_static_anchor_scan_pair(ra0, rb0)
+        if len(raw_a0) >= 60 and len(raw_b0) >= 60:
+            pa0, _ = _filter_range(
+                raw_a0 @ joint_sol["T_I_A"][:3, :3].T + joint_sol["T_I_A"][:3, 3]
+            )
+            pb0, _ = _filter_range(
+                raw_b0 @ joint_sol["T_I_B"][:3, :3].T + joint_sol["T_I_B"][:3, 3]
+            )
+            pts_g = np.vstack([pa0, pb0])
+            zh_g = float(np.percentile(pts_g[:, 2], 12))
+            n_g, d_g_old, _ = _fit_ground_plane_ransac(pts_g, z_hint=zh_g)
+            if n_g[2] < 0.0:
+                n_g, d_g_old = -n_g, -d_g_old
+            n_g = n_g / max(1e-9, float(np.linalg.norm(n_g)))
+            dz_shift = float(d_g_old) - float(cfg.imu_height_m)
+            shift_vec = dz_shift * n_g
+            T_I_A_exp = joint_sol["T_I_A"].copy()
+            T_I_B_exp = joint_sol["T_I_B"].copy()
+            T_I_A_exp[:3, 3] += shift_vec
+            T_I_B_exp[:3, 3] += shift_vec
+            joint_sol["T_I_A"] = T_I_A_exp
+            joint_sol["T_I_B"] = T_I_B_exp
+            joint_sol["sol_a"]["T_I_L"] = T_I_A_exp.copy()
+            joint_sol["sol_b"]["T_I_L"] = T_I_B_exp.copy()
+            joint_sol["sol_a"]["T_LI"] = T_I_A_exp[:3, 3].copy()
+            joint_sol["sol_b"]["T_LI"] = T_I_B_exp[:3, 3].copy()
+            joint_sol["sol_a"]["t_IL"] = -(T_I_A_exp[:3, :3].T @ T_I_A_exp[:3, 3])
+            joint_sol["sol_b"]["t_IL"] = -(T_I_B_exp[:3, :3].T @ T_I_B_exp[:3, 3])
+            imu_height_anchor = {
+                "imu_height_m": float(cfg.imu_height_m),
+                "old_ground_depth_m": round(float(d_g_old), 4),
+                "shift_along_ground_normal_m": round(float(dz_shift), 4),
+                "ground_normal_in_imu": [round(float(v), 5) for v in n_g],
+                "source_segment_id": ra0["segment_id"],
+            }
+
     T_AB_solo = np.linalg.inv(solo_a["T_I_L"]) @ solo_b["T_I_L"]
     T_AB_joint = np.linalg.inv(joint_sol["T_I_A"]) @ joint_sol["T_I_B"]
     l2l_cycle = {
@@ -1945,6 +2051,11 @@ def calibrate_dual_segments(
     p_a = ext_dir / extrinsics_filename(imu_frame, frame_a)
     p_b = ext_dir / extrinsics_filename(imu_frame, frame_b)
     p_ab = ext_dir / extrinsics_filename(frame_a, frame_b)
+    height_meta = (
+        {"imu_height_anchored": True, "imu_height_m": float(cfg.imu_height_m)}
+        if imu_height_anchor is not None
+        else {}
+    )
     save_extrinsics_yaml(
         str(p_a),
         parent_frame=imu_frame,
@@ -1953,6 +2064,7 @@ def calibrate_dual_segments(
         metadata={
             "method": "segmented_dual_2xL2I_L2L",
             "time_offset_s": joint_sol["tau_a_s"],
+            **height_meta,
         },
     )
     save_extrinsics_yaml(
@@ -1963,6 +2075,7 @@ def calibrate_dual_segments(
         metadata={
             "method": "segmented_dual_2xL2I_L2L",
             "time_offset_s": joint_sol["tau_b_s"],
+            **height_meta,
         },
     )
     save_extrinsics_yaml(
@@ -2015,7 +2128,11 @@ def calibrate_dual_segments(
     )
 
     cm_std = joint_sol["common_mode_std"]
-    has_tz_prior = cfg.t_z_prior_a_m is not None or cfg.t_z_prior_b_m is not None
+    has_tz_prior = (
+        cfg.t_z_prior_a_m is not None
+        or cfg.t_z_prior_b_m is not None
+        or imu_height_anchor is not None
+    )
     verdict = (
         "usable_joint_candidate"
         if (
@@ -2040,6 +2157,7 @@ def calibrate_dual_segments(
         "holdout_segment": ho_id,
         "recovered_gap_segments": rec_gaps,
         "deskew_refined": bool(cfg.deskew_refine),
+        "imu_height_anchor": imu_height_anchor,
         "extrinsics": exported,
         "pointclouds": overlays["pointclouds"],
         "result": {

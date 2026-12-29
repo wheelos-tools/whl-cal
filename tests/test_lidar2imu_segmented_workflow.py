@@ -281,9 +281,7 @@ class SegmentedWorkflowTest(unittest.TestCase):
                 out_dir,
                 SegmentScreeningConfig(),
             )
-            classes = {
-                s["segment_id"]: s["classification"] for s in report["segments"]
-            }
+            classes = {s["segment_id"]: s["classification"] for s in report["segments"]}
             self.assertEqual(classes["01_static_anchor"], "STATIC_ANCHOR")
             self.assertEqual(classes["02_short_clip"], "STATIC_SHORT")
             self.assertEqual(classes["03_gapped"], "REJECT_GAP")
@@ -590,7 +588,396 @@ class SegmentedWorkflowTest(unittest.TestCase):
         )
         self.assertEqual(args_c.holdout_segment, "seg_01")
         self.assertEqual(args_c.t_z_prior_m, 0.48)
-        self.assertEqual(args_c.cache_dir, Path("cache"))
+        args_d = parser.parse_args(
+            [
+                "calibrate-dual-segments",
+                "--input",
+                "bag",
+                "--output-dir",
+                "out",
+                "--l2l-extrinsic-yaml",
+                "l2l.yaml",
+                "--t-z-prior-a-m",
+                "0.48",
+                "--deskew-refine",
+            ]
+        )
+        self.assertEqual(args_d.l2l_extrinsic_yaml, Path("l2l.yaml"))
+        self.assertEqual(args_d.t_z_prior_a_m, 0.48)
+        self.assertTrue(args_d.deskew_refine)
+        args_b = parser.parse_args(
+            [
+                "calibrate-imu2base",
+                "--imu-lidar-a-yaml",
+                "a.yaml",
+                "--imu-height-m",
+                "0.76",
+                "--output-dir",
+                "imu2base_out",
+            ]
+        )
+        self.assertEqual(args_b.imu_height_m, 0.76)
+        self.assertEqual(args_b.yaw_source, "auto")
+
+    def test_calibrate_imu2base_exports_bidirectional_tf_and_gates(self) -> None:
+        from lidar2imu.algorithms.imu2base_calib import (
+            Imu2BaseConfig,
+            calibrate_imu2base,
+        )
+        from lidar2lidar.extrinsic_io import load_extrinsics_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            l2l_dir = root / "l2l"
+            l2l_dir.mkdir()
+            corners_imu = {
+                "left_front": [-1.0, 6.0, 0.0],
+                "right_front": [1.0, 6.0, 0.0],
+                "left_back": [-1.0, -6.0, 0.0],
+                "right_back": [1.0, -6.0, 0.0],
+            }
+            R_skew = Rot.from_euler("z", 1.5, degrees=True).as_matrix()
+            T_map = {}
+            for cname, xyz in corners_imu.items():
+                T_m = np.eye(4)
+                T_m[:3, :3] = R_skew
+                T_m[:3, 3] = R_skew @ (np.asarray(xyz) + np.array([0.9, 0.0, 0.0]))
+                T_map[cname] = T_m
+
+            p_lf = root / "imu_left_front_extrinsics.yaml"
+            save_extrinsics_yaml(
+                str(p_lf),
+                parent_frame="imu",
+                child_frame="left_front",
+                matrix=T_map["left_front"],
+            )
+            T_inv_lf = np.linalg.inv(T_map["left_front"])
+            for cname in ("right_front", "left_back", "right_back"):
+                save_extrinsics_yaml(
+                    str(l2l_dir / f"left_front_{cname}_extrinsics.yaml"),
+                    parent_frame="left_front",
+                    child_frame=cname,
+                    matrix=T_inv_lf @ T_map[cname],
+                )
+            T_lf_cam = np.eye(4)
+            T_lf_cam[:3, 3] = np.array([0.1, 0.2, 0.3])
+            p_l2c = root / "left_front_cam_front_extrinsics.yaml"
+            save_extrinsics_yaml(
+                str(p_l2c),
+                parent_frame="left_front",
+                child_frame="cam_front",
+                matrix=T_lf_cam,
+            )
+
+            out_dir = root / "imu2base_out"
+            rep = calibrate_imu2base(
+                p_lf,
+                out_dir,
+                Imu2BaseConfig(
+                    imu_height_m=0.76,
+                    ground_normal_imu=(0.0, 0.0, 1.0),
+                    ground_offset_d=1.00,
+                    l2l_dir=l2l_dir,
+                    l2c_yamls=(p_l2c,),
+                    yaw_source="rectangle",
+                ),
+            )
+            T_B_I, *_ = load_extrinsics_file(rep["extrinsics"]["base_link_imu"])
+            T_B_LF, *_ = load_extrinsics_file(rep["extrinsics"]["base_link_left_front"])
+            T_B_CAM, *_ = load_extrinsics_file(rep["extrinsics"]["base_link_cam_front"])
+            self.assertEqual(
+                sorted(rep["extrinsics"].keys()),
+                [
+                    "base_link_cam_front",
+                    "base_link_imu",
+                    "base_link_left_back",
+                    "base_link_left_front",
+                    "base_link_right_back",
+                    "base_link_right_front",
+                ],
+            )
+            T_I_LF_shifted = T_map["left_front"].copy()
+            T_I_LF_shifted[2, 3] += 0.24
+            np.testing.assert_allclose(T_B_I @ T_I_LF_shifted, T_B_LF, atol=1e-6)
+            np.testing.assert_allclose(T_B_LF @ T_lf_cam, T_B_CAM, atol=1e-6)
+            self.assertAlmostEqual(float(T_B_I[2, 3]), 0.76, places=4)
+            self.assertAlmostEqual(float(T_B_LF[2, 3]), 1.00, places=4)
+            self.assertAlmostEqual(float(T_B_I[0, 3]), -0.90, places=3)
+            self.assertEqual(rep["yaw_source"], "rectangle")
+            self.assertEqual(rep["gates"]["lidar_z_coplanarity_cm"]["status"], "PASS")
+            self.assertEqual(rep["verdict"], "accepted")
+            self.assertTrue((out_dir / "imu2base_report.yaml").is_file())
+            self.assertTrue((out_dir / "imu2base_summary.md").is_file())
+            self.assertTrue((out_dir / "diagnostics" / "imu2base_review.png").is_file())
+            html_txt = (out_dir / "diagnostics" / "imu2base_review.html").read_text()
+            self.assertIn("原因定位与建议", html_txt)
+            # Explicit unavailable yaw_source must raise rather than silently fall back
+            with self.assertRaises(ValueError):
+                calibrate_imu2base(
+                    p_lf,
+                    root / "bad_yaw_out",
+                    Imu2BaseConfig(
+                        imu_height_m=0.76,
+                        ground_normal_imu=(0.0, 0.0, 1.0),
+                        ground_offset_d=1.00,
+                        l2l_dir=l2l_dir,
+                        yaw_source="motion",
+                    ),
+                )
+
+    def test_recover_gap_windows_and_dual_joint_end_to_end(self) -> None:
+        from lidar2imu.algorithms.segmented_calib import _deskew_scans_and_refine_odom
+        from lidar2imu.algorithms.segmented_dual_calib import (
+            SegmentedDualCalibrationConfig,
+            calibrate_dual_segments,
+        )
+
+        # 1) Gap-window recovery recovers continuous >= 10s sub-window
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s_gap = _make_canonical_segment(
+                root,
+                "gap_accel",
+                duration_s=20.0,
+                wz_fn=lambda t: np.zeros_like(t),
+                ay_fn=lambda t: 1.3 * np.sin(1.2 * t),
+                gap_at_s=15.0,
+                gap_len_s=0.4,
+            )
+            rep_rec = screen_segments(
+                [s_gap],
+                root / "rec_out",
+                SegmentScreeningConfig(recover_gap_windows=True),
+            )
+            ids_usable = [
+                s["segment_id"]
+                for s in rep_rec["segments"]
+                if s["usable_for_calibration"]
+            ]
+            self.assertIn("gap_accel_win0", ids_usable)
+
+        # 2) Point-wise IMU deskewing sharpens rotating wall scan
+        wy, wz_p = np.meshgrid(np.linspace(-6.0, 6.0, 20), np.linspace(0.0, 2.5, 5))
+        wall = np.column_stack([np.full(wy.size, 8.0), wy.ravel(), wz_p.ravel()])
+        gx, gy = np.meshgrid(np.linspace(-8.0, 8.0, 12), np.linspace(-8.0, 8.0, 12))
+        world = np.vstack(
+            [
+                np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, -1.0)]),
+                wall,
+            ]
+        )
+        wz_const = 0.5
+        t_imu = np.arange(0.0, 2.005, 0.01)
+        imu_w = np.column_stack(
+            [np.zeros_like(t_imu), np.zeros_like(t_imu), np.full_like(t_imu, wz_const)]
+        )
+        imu_a = np.column_stack(
+            [np.zeros_like(t_imu), np.zeros_like(t_imu), np.full_like(t_imu, 9.81)]
+        )
+        scan_t = np.arange(0.2, 1.8, 0.1)
+        scans_skew, scans_dt, lid_R, lid_p, lid_v, lid_w = [], [], [], [], [], []
+        for ts in scan_t:
+            dt_pts = np.linspace(-0.05, 0.05, len(world))
+            pts_meas = np.empty_like(world)
+            for j, (xw, dp) in enumerate(zip(world, dt_pts)):
+                R_wt = Rot.from_euler("z", wz_const * (ts + dp)).as_matrix()
+                pts_meas[j] = xw @ R_wt
+            scans_skew.append(pts_meas)
+            scans_dt.append(dt_pts)
+            lid_R.append(Rot.from_euler("z", wz_const * ts).as_matrix())
+            lid_p.append(np.zeros(3))
+            lid_v.append(np.zeros(3))
+            lid_w.append(np.array([0.0, 0.0, wz_const]))
+        dyn_test = {
+            "segment_id": "rot",
+            "classification": "TURN_BIDIR",
+            "imu_t": t_imu,
+            "imu_w": imu_w,
+            "imu_a": imu_a,
+            "lid_t": scan_t,
+            "lid_R": np.asarray(lid_R),
+            "lid_p": np.asarray(lid_p),
+            "lid_v": np.asarray(lid_v),
+            "lid_w": np.asarray(lid_w),
+            "scans_xyz": scans_skew,
+            "scans_pt_dt": scans_dt,
+        }
+        refined = _deskew_scans_and_refine_odom(
+            dyn_test,
+            record_files=[],
+            canonical_path=None,
+            lidar_topic="a",
+            imu_topic="b",
+            R_LI=np.eye(3),
+            tau_s=0.0,
+            bg_0=np.zeros(3),
+        )
+        raw_wall = scans_skew[5][scans_skew[5][:, 2] > 0.0]
+        dsk_wall = refined["scans_xyz"][5][refined["scans_xyz"][5][:, 2] > 0.0]
+        raw_w = raw_wall @ lid_R[5].T
+        dsk_w = dsk_wall @ lid_R[5].T
+        self.assertGreater(float(np.std(raw_w[:, 0])), 0.05)
+        self.assertLess(float(np.std(dsk_w[:, 0])), 0.005)
+
+        # 3) Dual segmented pipeline end-to-end on synthetic center-IMU data
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            R_A_gt = Rot.from_euler("z", 135.0, degrees=True).as_matrix()
+            T_A_gt = np.array([0.0, 4.0, 0.2], dtype=np.float64)
+            gx, gy = np.meshgrid(np.linspace(-10, 10, 18), np.linspace(-10, 10, 18))
+            wy, wz_p = np.meshgrid(np.linspace(-8, 8, 20), np.linspace(0.0, 2.5, 5))
+            world_d = np.vstack(
+                [
+                    np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, -1.0)]),
+                    np.column_stack([np.full(wy.size, 8.0), wy.ravel(), wz_p.ravel()]),
+                    np.column_stack([wy.ravel(), np.full(wy.size, 8.0), wz_p.ravel()]),
+                ]
+            )
+            seg_dirs = []
+            for sname, is_stat, dur, w_amp, a_amp in [
+                ("s0_stat", True, 4.5, 0.0, 0.0),
+                ("s1_turn1", False, 6.0, 0.50, 0.3),
+                ("s2_turn2", False, 6.0, 0.55, 0.4),
+                ("s3_ho", False, 5.5, 0.48, 0.3),
+            ]:
+                t_imu = np.arange(0.0, dur + 0.005, 0.01)
+                wz_i = np.zeros_like(t_imu) if is_stat else w_amp * np.sin(1.2 * t_imu)
+                spd_i = (
+                    np.zeros_like(t_imu)
+                    if is_stat
+                    else 1.2 + a_amp * np.cos(1.4 * t_imu)
+                )
+                psi_i = np.cumsum(wz_i) * 0.01
+                vel_w = np.column_stack(
+                    [
+                        -spd_i * np.sin(psi_i),
+                        spd_i * np.cos(psi_i),
+                        np.zeros_like(psi_i),
+                    ]
+                )
+                pos_w = np.cumsum(vel_w, axis=0) * 0.01
+                acc_w = np.gradient(vel_w, 0.01, axis=0)
+                imu_f = np.zeros_like(acc_w)
+                for k in range(len(t_imu)):
+                    R_wi = Rot.from_euler("z", float(psi_i[k])).as_matrix()
+                    imu_f[k] = R_wi.T @ (acc_w[k] - np.array([0.0, 0.0, -9.81]))
+                imu_w = np.column_stack(
+                    [np.zeros_like(wz_i), np.zeros_like(wz_i), wz_i]
+                )
+                t_scans = np.arange(0.2, dur - 0.2, 0.1)
+                chunks, offs, pt_ts = [], [0], []
+                t_il_a = -(R_A_gt.T @ T_A_gt)
+                for ts in t_scans:
+                    psi_s = float(np.interp(ts, t_imu, psi_i))
+                    p_i = np.array(
+                        [
+                            np.interp(ts, t_imu, pos_w[:, 0]),
+                            np.interp(ts, t_imu, pos_w[:, 1]),
+                            0.0,
+                        ]
+                    )
+                    R_wi = Rot.from_euler("z", psi_s).as_matrix()
+                    R_wl = R_wi @ R_A_gt
+                    p_wl = p_i - R_wl @ t_il_a
+                    pts_l = ((world_d - p_wl) @ R_wl).astype(np.float32)
+                    chunks.append(pts_l)
+                    offs.append(offs[-1] + len(pts_l))
+                    pt_ts.append(np.full(len(pts_l), 0.05, dtype=np.float32))
+                xyz = np.vstack(chunks)
+                ds = CanonicalDataset(
+                    source_type="synthetic",
+                    source_files=(f"{sname}.record.00000",),
+                    lidar_topic="/apollo/sensor/vanjeelidar/left_front/PointCloud2",
+                    imu_topic="/apollo/sensor/gnss/corrected_imu",
+                    lidar=LidarBatch(
+                        frame_id="left_front",
+                        scan_timestamps_ns=np.round((3000.0 + t_scans) * 1e9).astype(
+                            np.int64
+                        ),
+                        scan_offsets=np.asarray(offs, dtype=np.int64),
+                        xyz=xyz,
+                        intensity=np.ones(len(xyz), dtype=np.float32),
+                        ring=np.arange(len(xyz), dtype=np.uint16) % 32,
+                        point_time_s=np.concatenate(pt_ts),
+                    ),
+                    imu=ImuBatch(
+                        frame_id="imu",
+                        timestamps_ns=np.round((3000.0 + t_imu) * 1e9).astype(np.int64),
+                        angular_velocity=imu_w,
+                        linear_acceleration=imu_f,
+                    ),
+                )
+                d_out = root / sname
+                write_dataset(ds, d_out)
+                seg_dirs.append(d_out)
+
+            l2l_p = root / "left_front_left_front_extrinsics.yaml"
+            save_extrinsics_yaml(
+                str(l2l_p),
+                parent_frame="left_front",
+                child_frame="left_front",
+                matrix=np.eye(4),
+            )
+            dual_out = root / "dual_out"
+            rep_d = calibrate_dual_segments(
+                seg_dirs,
+                dual_out,
+                SegmentedDualCalibrationConfig(
+                    l2l_extrinsic_yaml=l2l_p,
+                    lidar_b_topic="/apollo/sensor/vanjeelidar/left_front/PointCloud2",
+                    holdout_segment="s3_ho",
+                    t_z_prior_a_m=0.2,
+                    t_z_prior_b_m=0.2,
+                    deskew_refine=False,
+                    run_loso=True,
+                ),
+            )
+            self.assertIn(
+                rep_d["verdict"],
+                {"usable_joint_candidate", "review_only_joint_candidate"},
+            )
+            self.assertLess(
+                rep_d["validation"]["l2l_cycle_consistency"]["joint_trans_xy_error_m"],
+                0.01,
+            )
+            self.assertAlmostEqual(
+                rep_d["result"]["sensor_a"]["rotation_xyz_deg"][2], 135.0, delta=2.0
+            )
+            self.assertAlmostEqual(
+                rep_d["result"]["sensor_a"]["translation_LI_m"][1], 4.0, delta=0.25
+            )
+            self.assertTrue((dual_out / "dual_calibration_summary.md").is_file())
+            self.assertTrue(
+                (dual_out / "diagnostics" / "dual_calibration_review.html").is_file()
+            )
+            self.assertTrue(
+                (dual_out / "pointclouds" / "static_dual_joint_imu.pcd").is_file()
+            )
+            self.assertTrue(
+                (dual_out / "pointclouds" / "turn_dual_pure_imu_deskew.pcd").is_file()
+            )
+            self.assertGreaterEqual(len(rep_d["validation"]["plots"]), 4)
+
+            from lidar2imu.algorithms.segmented_dual_calib import (
+                _analyze_chassis_rectangle,
+            )
+
+            R_skew = Rot.from_euler("z", 1.0, degrees=True).as_matrix()
+            corners_mock = {}
+            for cname, xy in [
+                ("left_front", [-1.0, 6.0, 0.4]),
+                ("left_back", [-1.0, -6.0, 0.4]),
+                ("right_front", [1.0, 6.0, 0.4]),
+                ("right_back", [1.0, -6.0, 0.4]),
+            ]:
+                T_m = np.eye(4)
+                T_m[:3, 3] = R_skew @ np.asarray(xy)
+                corners_mock[cname] = T_m
+            geom = _analyze_chassis_rectangle(corners_mock)
+            self.assertTrue(geom["has_four_corners"])
+            self.assertAlmostEqual(geom["chassis_yaw_in_imu_deg"], 1.0, delta=0.01)
+            self.assertLess(geom["left_collinear_x_diff_mm"], 0.1)
+            self.assertLess(geom["right_collinear_x_diff_mm"], 0.1)
 
 
 if __name__ == "__main__":

@@ -839,7 +839,123 @@ def render_methods_comparison_sheet(
         fontsize=12,
         fontweight="bold",
     )
-    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    fig.tight_layout(rect=(0, 0, 1, 0.955), h_pad=2.4)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=160)
     plt.close(fig)
+
+
+def write_l2l_review_html(output_dir: Path) -> Path:
+    """Write a standalone customer-facing L2L diagnostic HTML page."""
+    import html as _html
+
+    import yaml
+
+    output_dir = Path(output_dir)
+    diag_dir = output_dir / "diagnostics"
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    acc_p = diag_dir / "acceptance_report.yaml"
+    met_p = output_dir / "metrics.yaml"
+    acc = yaml.safe_load(acc_p.read_text()) if acc_p.is_file() else {}
+    met = yaml.safe_load(met_p.read_text()) if met_p.is_file() else {}
+    acc = acc if isinstance(acc, dict) else {}
+    met = met if isinstance(met, dict) else {}
+
+    status = str(acc.get("status") or "review").lower()
+    badge_col = (
+        "#1b9e77"
+        if status == "pass"
+        else ("#d95f02" if status in {"warning", "fail"} else "#c28e00")
+    )
+    badge = (
+        f'<span style="background:{badge_col};color:#fff;padding:2px 8px;'
+        f'border-radius:4px;font-size:13px;">{_html.escape(status.upper())}</span>'
+    )
+
+    suggestions: list[str] = []
+    gate_rows = []
+    for g in acc.get("gates", []):
+        gn = str(g.get("name", ""))
+        gs = str(g.get("status", ""))
+        ev = str(g.get("evidence", ""))
+        act = str(g.get("action", ""))
+        gate_rows.append(
+            f"<tr><td><code>{_html.escape(gn)}</code></td>"
+            f"<td><b>{_html.escape(gs.upper())}</b></td>"
+            f"<td>{_html.escape(ev)}</td><td>{_html.escape(act)}</td></tr>"
+        )
+        if gs in {"warning", "fail"}:
+            if gn == "visual_geometry":
+                suggestions.append(
+                    f"<b>视觉几何告警</b>（{_html.escape(ev)}）："
+                    "优先查看下方墙角放大图；若边缘清晰仅少数远距噪点拉高 p95 可结合业务评估；"
+                    "若存在双影建议剔除低重叠窗口或补采近距墙角场景。"
+                )
+            elif gn == "scene_sufficiency":
+                suggestions.append(
+                    "<b>场景充分性提示</b>：部分窗口共享墙角或重叠偏少，"
+                    "补采多方向墙面/柱体静态场景可提升收敛稳定性。"
+                )
+            else:
+                suggestions.append(
+                    f"<b>{_html.escape(gn)} ({_html.escape(gs)})</b>："
+                    f"{_html.escape(act or ev)}"
+                )
+    if not suggestions:
+        suggestions.append("所有门限均已通过，请复核下方墙角放大图确认无局部错位。")
+
+    s = met.get("summary", {})
+    min_ov = s.get("min_overlap_ratio")
+    ov_str = f"{round(float(min_ov) * 100, 1)}%" if min_ov is not None else "n/a"
+    summary_line = (
+        f"校准边数: <b>{s.get('calibrated_edges', '-')}</b> | "
+        f"健康场景: <b>{s.get('healthy_scene_count', '-')}/"
+        f"{s.get('scene_count', '-')}</b> | "
+        f"最小重叠: <b>{ov_str}</b>"
+        if s
+        else ""
+    )
+
+    imgs_html = []
+    for rel, cap in [
+        ("bev/methods_comparison.png", "算法对比（墙角放大 + 重复性 & 闭环残差）"),
+        ("bev/scenes_comparison_bev.png", "多场景融合 BEV 对比"),
+    ]:
+        if (diag_dir / rel).is_file():
+            imgs_html.append(
+                f'<figure style="margin:14px 0;"><figcaption><b>{cap}</b></figcaption>'
+                f'<img src="{rel}" style="max-width:100%;border:1px solid #ddd;"/>'
+                "</figure>"
+            )
+
+    pcd_p = diag_dir / "merged_cloud_loop_closure.pcd"
+    pcd_html = (
+        "<details><summary>"
+        "<b>按需查看 3D 融合点云（中间 .ply/.npz 已隔离在 pair_reviews/）</b>"
+        "</summary>"
+        f'<p><code>cloudcompare "{_html.escape(str(pcd_p.resolve()))}"</code></p>'
+        "</details>"
+        if pcd_p.is_file()
+        else ""
+    )
+    html_text = (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        "<title>LiDAR2LiDAR 诊断与建议</title>"
+        "<style>body{font-family:sans-serif;margin:24px;color:#222;}"
+        "table{border-collapse:collapse;width:100%;font-size:13px;margin:10px 0;}"
+        "th,td{border:1px solid #ccc;padding:6px 8px;text-align:left;}"
+        "th{background:#f5f5f5;}</style></head><body>"
+        f"<h1>LiDAR2LiDAR 标定诊断与建议 {badge}</h1>"
+        f"<p>{summary_line}</p>"
+        "<h2>1. 原因定位与建议</h2><ul>"
+        + "".join(f"<li>{x}</li>" for x in suggestions)
+        + "</ul><h2>2. 关键诊断图（先看图片，无需先开点云）</h2>"
+        + "\n".join(imgs_html)
+        + "<h2>3. 门限明细</h2>"
+        "<table><tr><th>门限</th><th>状态</th><th>证据</th><th>建议</th></tr>"
+        + "".join(gate_rows)
+        + f"</table>{pcd_html}</body></html>\n"
+    )
+    out_p = diag_dir / "l2l_review.html"
+    out_p.write_text(html_text)
+    return out_p

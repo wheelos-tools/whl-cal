@@ -18,6 +18,7 @@ from lidar2imu.algorithms.gril.native_runner import (
     NativeBatchRunConfig,
     run_native_batch,
 )
+from lidar2imu.algorithms.imu2base_calib import Imu2BaseConfig, calibrate_imu2base
 from lidar2imu.algorithms.joint_dual_calib import (
     JointCalibrationConfig,
     run_joint_dual_calibration,
@@ -778,6 +779,7 @@ def _calibrate_dual_segments(args: argparse.Namespace) -> None:
         t_z_prior_a_m=args.t_z_prior_a_m,
         t_z_prior_b_m=args.t_z_prior_b_m,
         t_z_prior_sigma_m=args.t_z_prior_sigma_m,
+        imu_height_m=args.imu_height_m,
         odom_voxel_m=args.odom_voxel_m,
         recover_gap_windows=not args.no_recover_gaps,
         deskew_refine=args.deskew_refine,
@@ -819,6 +821,11 @@ def _add_calibrate_dual_segments(subparsers) -> None:
     parser.add_argument("--t-z-prior-a-m", type=float)
     parser.add_argument("--t-z-prior-b-m", type=float)
     parser.add_argument("--t-z-prior-sigma-m", type=float, default=0.04)
+    parser.add_argument(
+        "--imu-height-m",
+        type=float,
+        help="Measured vertical height of imu_link origin above flat ground (m)",
+    )
     parser.add_argument("--odom-voxel-m", type=float, default=0.35)
     parser.add_argument("--cache-dir-a", type=Path)
     parser.add_argument("--cache-dir-b", type=Path)
@@ -826,6 +833,72 @@ def _add_calibrate_dual_segments(subparsers) -> None:
     parser.add_argument("--deskew-refine", action="store_true")
     parser.add_argument("--skip-loso", action="store_true")
     parser.set_defaults(handler=_calibrate_dual_segments)
+
+
+def _calibrate_imu2base(args: argparse.Namespace) -> None:
+    gn = tuple(args.ground_normal) if args.ground_normal is not None else None
+    xy_ov = tuple(args.base_xy_m) if args.base_xy_m is not None else None
+    cfg = Imu2BaseConfig(
+        imu_height_m=args.imu_height_m,
+        imu_frame=args.imu_frame,
+        base_frame=args.base_frame,
+        yaw_source=args.yaw_source,
+        ground_normal_imu=gn,
+        ground_offset_d=args.ground_offset_d,
+        static_pcd_path=args.static_pcd,
+        l2l_dir=args.l2l_dir,
+        l2c_yamls=tuple(args.l2c_extrinsic_yaml or ()),
+        cache_dir_a=args.cache_dir_a,
+        cache_dir_b=args.cache_dir_b,
+        heading_cache_dir=args.heading_cache_dir,
+        lidar_a_frame=args.lidar_a_frame,
+        lidar_b_frame=args.lidar_b_frame,
+        base_xy_override_m=xy_ov,
+    )
+    calibrate_imu2base(
+        args.imu_lidar_a_yaml,
+        args.output_dir,
+        cfg,
+        imu_lidar_b_yaml=args.imu_lidar_b_yaml,
+        record_inputs=list(args.input) if args.input else None,
+    )
+    print(args.output_dir / "imu2base_report.yaml")
+    print(args.output_dir / "imu2base_summary.md")
+    print(args.output_dir / "diagnostics" / "imu2base_review.html")
+
+
+def _add_calibrate_imu2base(subparsers) -> None:
+    parser = subparsers.add_parser(
+        "calibrate-imu2base",
+        help=(
+            "Run standalone imu2baselink calibration, GNSS heading / straight-motion "
+            "validation, acceptance gates, and flat base_link TF export"
+        ),
+    )
+    parser.add_argument("--imu-lidar-a-yaml", type=Path, required=True)
+    parser.add_argument("--imu-lidar-b-yaml", type=Path)
+    parser.add_argument("--l2l-dir", type=Path)
+    parser.add_argument("--l2c-extrinsic-yaml", type=Path, action="append")
+    parser.add_argument("--static-pcd", type=Path)
+    parser.add_argument("--ground-normal", type=float, nargs=3)
+    parser.add_argument("--ground-offset-d", type=float)
+    parser.add_argument("--imu-height-m", type=float, required=True)
+    parser.add_argument("--base-xy-m", type=float, nargs=2)
+    parser.add_argument("--imu-frame", default="imu")
+    parser.add_argument("--base-frame", default="base_link")
+    parser.add_argument("--lidar-a-frame", default="left_front")
+    parser.add_argument("--lidar-b-frame", default="right_back")
+    parser.add_argument(
+        "--yaw-source",
+        choices=("auto", "motion", "rectangle", "imu"),
+        default="auto",
+    )
+    parser.add_argument("--cache-dir-a", type=Path)
+    parser.add_argument("--cache-dir-b", type=Path)
+    parser.add_argument("--heading-cache-dir", type=Path)
+    parser.add_argument("--input", type=Path, action="append")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.set_defaults(handler=_calibrate_imu2base)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -849,6 +922,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_screen_segments(subparsers)
     _add_calibrate_segments(subparsers)
     _add_calibrate_dual_segments(subparsers)
+    _add_calibrate_imu2base(subparsers)
     reference = subparsers.add_parser(
         "reference-info", help="Print the frozen ROS-GRIL reference identity"
     )
