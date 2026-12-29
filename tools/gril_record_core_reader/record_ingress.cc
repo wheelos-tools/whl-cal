@@ -67,8 +67,9 @@ const FieldDescriptor *Field(const Message &message, const std::string &name,
                              bool required = false) {
   const auto *field = message.GetDescriptor()->FindFieldByName(name);
   if (required && field == nullptr) {
-    throw std::runtime_error("Missing protobuf field " +
-                             message.GetDescriptor()->full_name() + "." + name);
+    throw std::runtime_error(
+        std::string("Missing protobuf field ") +
+        std::string(message.GetDescriptor()->full_name()) + "." + name);
   }
   return field;
 }
@@ -90,7 +91,7 @@ double NumericValue(const Message &message, const FieldDescriptor *field) {
     return static_cast<double>(reflection->GetUInt64(message, field));
   default:
     throw std::runtime_error("Protobuf field is not numeric: " +
-                             field->full_name());
+                             std::string(field->full_name()));
   }
 }
 
@@ -100,7 +101,7 @@ double Number(const Message &message, const std::string &name,
   if (field == nullptr)
     return fallback;
   const auto *reflection = message.GetReflection();
-  if (field->is_optional() && !reflection->HasField(message, field)) {
+  if (field->has_presence() && !reflection->HasField(message, field)) {
     return fallback;
   }
   return NumericValue(message, field);
@@ -120,7 +121,7 @@ const Message *Nested(const Message &message, const std::string &name) {
     return nullptr;
   }
   const auto *reflection = message.GetReflection();
-  if (field->is_optional() && !reflection->HasField(message, field)) {
+  if (field->has_presence() && !reflection->HasField(message, field)) {
     return nullptr;
   }
   return &reflection->GetMessage(message, field);

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 
+from common.evaluation import write_table_csv
 from lidar2imu.adapters import create_adapter, supported_input_types
 from lidar2imu.adapters.base import AdapterConfig
 from lidar2imu.algorithms.gril.frontend_runner import (
@@ -20,12 +21,18 @@ from lidar2imu.algorithms.gril.native_runner import (
 )
 from lidar2imu.algorithms.imu2base_calib import Imu2BaseConfig, calibrate_imu2base
 from lidar2imu.algorithms.joint_dual_calib import (
+    DualSegmentSpec,
     JointCalibrationConfig,
+    MultiSegmentSpec,
     run_joint_dual_calibration,
+    run_joint_dual_calibration_segmented,
+    run_joint_multi_calibration_segmented,
 )
 from lidar2imu.algorithms.segmented_calib import (
+    SegmentedCalibConfig,
     SegmentedCalibrationConfig,
     calibrate_segments,
+    run_segmented_calibration,
 )
 from lidar2imu.algorithms.segmented_dual_calib import (
     SegmentedDualCalibrationConfig,
@@ -51,11 +58,12 @@ from lidar2imu.evaluation.quality_gates import (
     write_quality_gate_report,
 )
 from lidar2imu.evaluation.segment_diagnostics import (
-    SegmentScreeningConfig,
-    screen_segments,
+    SegmentScreeningConfig as DiagnosticSegmentScreeningConfig,
 )
+from lidar2imu.evaluation.segment_diagnostics import screen_segments
 from lidar2imu.reference.gril.identity import REFERENCE
 from lidar2imu.reference.gril.runner import ReferenceRunConfig, run_reference
+from lidar2imu.segmentation import SegmentScreeningConfig, prepare_segmented_inputs
 from lidar2imu.segments import extract_segment
 
 
@@ -255,6 +263,7 @@ def _run_native_full(args: argparse.Namespace) -> None:
             min_accum_duration_s=args.min_accum_duration_s,
             max_accum_duration_s=args.max_accum_duration_s,
             eof_policy=args.eof_policy,
+            cleanup_native_input=args.cleanup_native_input,
         )
     )
     print(result)
@@ -493,6 +502,11 @@ def _add_native_full_run(subparsers) -> None:
         default="fail",
     )
     parser.add_argument(
+        "--cleanup-native-input",
+        action="store_true",
+        help="Remove temporary native_dataset_v1.bin after recording its SHA-256",
+    )
+    parser.add_argument(
         "--lidar-topic",
         default="/apollo/sensor/vanjeelidar/up/PointCloud2",
     )
@@ -591,25 +605,423 @@ def _add_dual_diagnostics(subparsers) -> None:
     parser.set_defaults(handler=_evaluate_dual_diagnostics)
 
 
+def _resolve_capture_input_groups(
+    raw_inputs: list[Path], input_type: str
+) -> tuple[list[tuple[Path, ...]], list[str]]:
+    """Group multi-shard record paths by capture stem without merging distinct sessions."""
+    import re
+
+    groups: list[tuple[Path, ...]] = []
+    labels: list[str] = []
+    for raw in raw_inputs:
+        raw_str = str(raw)
+        if "," in raw_str:
+            parts = tuple(Path(p.strip()) for p in raw_str.split(",") if p.strip())
+            groups.append(parts)
+            stem = re.sub(r"\.record\.\d+$", "", parts[0].name)
+            labels.append(stem or parts[0].stem)
+            continue
+        if input_type == "record" and raw.is_dir():
+            from lidar2lidar.record_utils import discover_record_files
+
+            discovered = [Path(p) for p in discover_record_files(str(raw))]
+            by_stem: dict[str, list[Path]] = {}
+            for p in discovered:
+                stem = re.sub(r"\.record\.\d+$", "", p.name)
+                by_stem.setdefault(stem, []).append(p)
+            for stem, files in sorted(by_stem.items()):
+                groups.append(tuple(sorted(files)))
+                labels.append(stem)
+            continue
+        if input_type == "record" and re.search(r"\.record\.\d+$", raw.name):
+            stem = re.sub(r"\.record\.\d+$", "", raw.name)
+            if groups and labels and labels[-1] == stem:
+                groups[-1] = (*groups[-1], raw)
+            else:
+                groups.append((raw,))
+                labels.append(stem)
+            continue
+        groups.append((raw,))
+        if raw.name == "dataset.yaml":
+            lbl = (
+                raw.parent.parent.name
+                if raw.parent.name == "dataset"
+                else raw.parent.name
+            )
+        else:
+            lbl = raw.stem
+        labels.append(lbl)
+    return groups, labels
+
+
+def _prepare_segments(args: argparse.Namespace) -> None:
+    screening = SegmentScreeningConfig(
+        max_lidar_gap_s=args.max_lidar_gap_s,
+        max_imu_gap_s=args.max_imu_gap_s,
+        min_segment_scans=args.min_segment_scans,
+        min_segment_duration_s=args.min_segment_duration_s,
+        min_eligible_duration_s=args.min_eligible_duration_s,
+    )
+    input_groups, labels = _resolve_capture_input_groups(args.input, args.input_type)
+    ledger = prepare_segmented_inputs(
+        input_groups,
+        input_type=args.input_type,
+        lidar_topic=args.lidar_topic,
+        imu_topic=args.imu_topic,
+        scan_lines=args.scan_lines,
+        output_dir=args.output_dir,
+        core_record_ingress=args.core_record_ingress,
+        config=screening,
+        source_labels=labels,
+    )
+    ledger_path = args.output_dir / "segment_audit.yaml"
+    _write_yaml(ledger, ledger_path)
+    write_table_csv(
+        args.output_dir / "dropped_scans.csv",
+        ledger["data_accounting"]["dropped_scans"],
+    )
+
+
+def _add_prepare_segments(subparsers) -> None:
+    parser = subparsers.add_parser(
+        "prepare-segments",
+        help="Automatically audit, split around gaps/anomalies, and screen continuous segments",
+    )
+    parser.add_argument("--input", type=Path, action="append", required=True)
+    parser.add_argument(
+        "--input-type",
+        choices=(*supported_input_types(), "canonical"),
+        default="record",
+    )
+    parser.add_argument("--core-record-ingress", type=Path)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--lidar-topic",
+        default="/apollo/sensor/hesai/main_front/PointCloud2",
+    )
+    parser.add_argument("--imu-topic", default="/apollo/sensor/gnss/imu")
+    parser.add_argument("--scan-lines", type=int, default=40)
+    parser.add_argument("--max-lidar-gap-s", type=float, default=0.25)
+    parser.add_argument("--max-imu-gap-s", type=float, default=0.05)
+    parser.add_argument("--min-segment-scans", type=int, default=100)
+    parser.add_argument("--min-segment-duration-s", type=float, default=10.0)
+    parser.add_argument("--min-eligible-duration-s", type=float, default=50.0)
+    parser.set_defaults(handler=_prepare_segments)
+
+
+def _calibrate_segmented(args: argparse.Namespace) -> None:
+    multi_batch_exec = (
+        args.multi_batch_executable
+        if args.multi_batch_executable is not None
+        else args.executable.with_name("gril_native_multi_batch")
+    )
+    screening = SegmentScreeningConfig(
+        max_lidar_gap_s=args.max_lidar_gap_s,
+        max_imu_gap_s=args.max_imu_gap_s,
+        min_segment_scans=args.min_segment_scans,
+        min_segment_duration_s=args.min_segment_duration_s,
+        min_eligible_duration_s=args.min_eligible_duration_s,
+    )
+    cfg = SegmentedCalibConfig(
+        gril_config=args.config,
+        full_frontend_executable=args.executable,
+        multi_batch_executable=multi_batch_exec,
+        batch_executable=args.batch_executable,
+        core_record_ingress=args.core_record_ingress,
+        input_type=args.input_type,
+        lidar_topic=args.lidar_topic,
+        imu_topic=args.imu_topic,
+        scan_lines=args.scan_lines,
+        screening=screening,
+        ikd_rebuild=args.ikd_rebuild,
+        cut_mode=args.cut_mode,
+        min_cut_points=args.min_cut_points,
+        cut_frame_num=args.cut_frame_num,
+        odom_ground_mode=args.odom_ground_mode,
+        min_effective_features=args.min_effective_features,
+        ahrs_imu_hz=args.ahrs_imu_hz,
+        ahrs_dt_mode=args.ahrs_dt_mode,
+        eof_policy=args.eof_policy,
+        cleanup_native_input=not args.keep_native_input,
+        imu_sensor_height=args.imu_sensor_height,
+        normalize_butterworth_gain=(True if args.normalize_butterworth_gain else None),
+        world_frame_gravity_in_acc_cost=(
+            True if args.world_frame_gravity_in_acc_cost else None
+        ),
+        ground_plane_imu_to_ground=(True if args.ground_plane_imu_to_ground else None),
+        use_imu_angular_in_acc_cost=(
+            True if args.use_imu_angular_in_acc_cost else None
+        ),
+        skip_secondary_acc_norm=(True if args.skip_secondary_acc_norm else None),
+        acc_bias_bound_m_s2=args.acc_bias_bound_m_s2,
+        max_xcorr_lag_s=args.max_xcorr_lag_s,
+        max_time_lag_2_s=args.max_time_lag_2_s,
+        share_time_offset=not args.per_segment_time_offset,
+        solver_mode=args.solver_mode,
+        reuse_frontend_runs_dir=args.reuse_frontend_runs,
+    )
+    train_groups, train_labels = _resolve_capture_input_groups(
+        args.input, args.input_type
+    )
+    holdout_groups: list[tuple[Path, ...]] | None = None
+    holdout_labels: list[str] | None = None
+    if args.holdout_input:
+        holdout_groups, holdout_labels = _resolve_capture_input_groups(
+            args.holdout_input, args.input_type
+        )
+    res = run_segmented_calibration(
+        train_inputs=train_groups,
+        holdout_inputs=holdout_groups,
+        train_labels=train_labels,
+        holdout_labels=holdout_labels,
+        output_dir=args.output_dir,
+        cfg=cfg,
+    )
+    print(res["paradigm"]["metrics"])
+    print(res["paradigm"]["acceptance_report"])
+
+
+def _add_calibrate_segmented(subparsers) -> None:
+    parser = subparsers.add_parser(
+        "calibrate-segmented",
+        help=(
+            "Run unified single-LiDAR segmented audit, per-segment GRIL, "
+            "multi-segment joint optimization, holdout, and shared-paradigm evaluation"
+        ),
+    )
+    parser.add_argument("--input", type=Path, action="append", required=True)
+    parser.add_argument("--holdout-input", type=Path, action="append")
+    parser.add_argument(
+        "--input-type",
+        choices=(*supported_input_types(), "canonical"),
+        default="record",
+    )
+    parser.add_argument("--core-record-ingress", type=Path)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--executable", type=Path, required=True)
+    parser.add_argument("--batch-executable", type=Path)
+    parser.add_argument("--multi-batch-executable", type=Path)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--lidar-topic",
+        default="/apollo/sensor/hesai/main_front/PointCloud2",
+    )
+    parser.add_argument("--imu-topic", default="/apollo/sensor/gnss/imu")
+    parser.add_argument("--scan-lines", type=int, default=40)
+    parser.add_argument("--max-lidar-gap-s", type=float, default=0.25)
+    parser.add_argument("--max-imu-gap-s", type=float, default=0.05)
+    parser.add_argument("--min-segment-scans", type=int, default=100)
+    parser.add_argument("--min-segment-duration-s", type=float, default=10.0)
+    parser.add_argument("--min-eligible-duration-s", type=float, default=50.0)
+    parser.add_argument("--ikd-rebuild", choices=("async", "sync"), default="sync")
+    parser.add_argument(
+        "--cut-mode", choices=("equal_count", "equal_time"), default="equal_count"
+    )
+    parser.add_argument("--min-cut-points", type=int, default=0)
+    parser.add_argument("--cut-frame-num", type=int)
+    parser.add_argument(
+        "--odom-ground-mode", choices=("golden", "disabled"), default="golden"
+    )
+    parser.add_argument("--min-effective-features", type=int, default=0)
+    parser.add_argument("--ahrs-imu-hz", type=int, default=200)
+    parser.add_argument(
+        "--ahrs-dt-mode",
+        choices=("package_reset", "continuous"),
+        default="package_reset",
+    )
+    parser.add_argument(
+        "--eof-policy", choices=("fail", "calibrate"), default="calibrate"
+    )
+    parser.add_argument("--keep-native-input", action="store_true")
+    parser.add_argument("--imu-sensor-height", type=float)
+    parser.add_argument("--normalize-butterworth-gain", action="store_true")
+    parser.add_argument("--world-frame-gravity-in-acc-cost", action="store_true")
+    parser.add_argument("--ground-plane-imu-to-ground", action="store_true")
+    parser.add_argument("--use-imu-angular-in-acc-cost", action="store_true")
+    parser.add_argument("--skip-secondary-acc-norm", action="store_true")
+    parser.add_argument("--acc-bias-bound-m-s2", type=float)
+    parser.add_argument("--max-xcorr-lag-s", type=float)
+    parser.add_argument("--max-time-lag-2-s", type=float)
+    parser.add_argument("--per-segment-time-offset", action="store_true")
+    parser.add_argument(
+        "--solver-mode",
+        choices=("preint", "gril"),
+        default="preint",
+        help="Backend estimator: preint (unified SE(3) IMU preintegration) or gril (baseline)",
+    )
+    parser.add_argument(
+        "--reuse-frontend-runs",
+        type=Path,
+        help="Optional prior segmented output dir to reuse completed Stage-2 frontend batch traces",
+    )
+    parser.set_defaults(handler=_calibrate_segmented)
+
+
 def _calibrate_dual_joint(args: argparse.Namespace) -> None:
     cfg = JointCalibrationConfig(
         z_cm_prior_m=args.z_cm_prior_m,
         max_static_windows=args.max_static_windows,
         max_turn_windows=args.max_turn_windows,
     )
-    run_joint_dual_calibration(
-        dataset_a=args.dataset_a,
-        run_dir_a=args.run_dir_a,
-        dataset_b=args.dataset_b,
-        run_dir_b=args.run_dir_b,
-        output_dir=args.output_dir,
-        label_a=args.label_a,
-        label_b=args.label_b,
-        mode=args.mode,
-        config=cfg,
-        save_l2l_feature_debug=args.save_l2l_feature_debug,
-    )
+    if args.segment:
+        specs = []
+        for idx, spec_str in enumerate(args.segment):
+            parts = [p.strip() for p in spec_str.split(",")]
+            if len(parts) != 4:
+                raise ValueError(
+                    "--segment expects DATASET_A,RUN_DIR_A,DATASET_B,RUN_DIR_B"
+                )
+            specs.append(
+                DualSegmentSpec(
+                    segment_id=f"seg_{idx:02d}",
+                    dataset_a=Path(parts[0]),
+                    run_dir_a=Path(parts[1]),
+                    dataset_b=Path(parts[2]),
+                    run_dir_b=Path(parts[3]),
+                )
+            )
+        ho_spec = None
+        if args.holdout_segment:
+            hp = [p.strip() for p in args.holdout_segment.split(",")]
+            if len(hp) != 4:
+                raise ValueError(
+                    "--holdout-segment expects DATASET_A,RUN_DIR_A,DATASET_B,RUN_DIR_B"
+                )
+            ho_spec = DualSegmentSpec(
+                segment_id="holdout",
+                dataset_a=Path(hp[0]),
+                run_dir_a=Path(hp[1]),
+                dataset_b=Path(hp[2]),
+                run_dir_b=Path(hp[3]),
+            )
+        run_joint_dual_calibration_segmented(
+            output_dir=args.output_dir,
+            segments=specs,
+            label_a=args.label_a,
+            label_b=args.label_b,
+            mode=args.mode,
+            config=cfg,
+            solver_mode=args.solver_mode,
+            share_time_offset=not args.per_segment_time_offset,
+            holdout_segment=ho_spec,
+        )
+    elif args.input_a and args.input_b:
+        if not args.gril_config_a or not args.gril_config_b or not args.executable:
+            raise ValueError(
+                "--input-a/--input-b segmented mode requires --gril-config-a, "
+                "--gril-config-b, and --executable"
+            )
+        groups_a, labels_a = _resolve_capture_input_groups(
+            args.input_a, args.input_type
+        )
+        groups_b, _ = _resolve_capture_input_groups(args.input_b, args.input_type)
+        gril_overrides = {
+            k: v
+            for k, v in {
+                "imu_sensor_height": args.imu_sensor_height,
+                "max_xcorr_lag_s": args.max_xcorr_lag_s,
+                "max_time_lag_2_s": args.max_time_lag_2_s,
+                "rot_init_max_iters": args.rot_init_max_iters,
+                "use_imu_angular_in_acc_cost": (
+                    True if args.use_imu_angular_in_acc_cost else None
+                ),
+                "skip_secondary_acc_norm": (
+                    True if args.skip_secondary_acc_norm else None
+                ),
+            }.items()
+            if v is not None
+        }
+        ho_groups_a = (
+            _resolve_capture_input_groups(args.holdout_a, args.input_type)[0]
+            if args.holdout_a
+            else None
+        )
+        ho_groups_b = (
+            _resolve_capture_input_groups(args.holdout_b, args.input_type)[0]
+            if args.holdout_b
+            else None
+        )
+        ho_spec = None
+        if args.holdout_segment:
+            hp = [p.strip() for p in args.holdout_segment.split(",")]
+            if len(hp) != 4:
+                raise ValueError(
+                    "--holdout-segment expects DATASET_A,RUN_DIR_A,DATASET_B,RUN_DIR_B"
+                )
+            ho_spec = DualSegmentSpec(
+                segment_id="holdout",
+                dataset_a=Path(hp[0]),
+                run_dir_a=Path(hp[1]),
+                dataset_b=Path(hp[2]),
+                run_dir_b=Path(hp[3]),
+            )
+        run_joint_dual_calibration_segmented(
+            output_dir=args.output_dir,
+            inputs_a=groups_a,
+            inputs_b=groups_b,
+            input_type=args.input_type,
+            lidar_topic_a=args.lidar_topic_a,
+            lidar_topic_b=args.lidar_topic_b,
+            imu_topic=args.imu_topic,
+            scan_lines_a=args.scan_lines_a,
+            scan_lines_b=args.scan_lines_b,
+            gril_config_a=args.gril_config_a,
+            gril_config_b=args.gril_config_b,
+            executable=args.executable,
+            core_record_ingress=args.core_record_ingress,
+            screening_cfg=SegmentScreeningConfig(
+                min_eligible_duration_s=args.min_eligible_duration_s
+            ),
+            label_a=args.label_a,
+            label_b=args.label_b,
+            mode=args.mode,
+            config=cfg,
+            eof_policy=args.eof_policy,
+            ahrs_imu_hz=args.ahrs_imu_hz,
+            ahrs_dt_mode=args.ahrs_dt_mode,
+            odom_ground_mode=args.odom_ground_mode,
+            ikd_rebuild=args.ikd_rebuild,
+            cut_mode=args.cut_mode,
+            min_cut_points=args.min_cut_points,
+            cut_frame_num=args.cut_frame_num,
+            min_effective_features=args.min_effective_features,
+            motion_start_min_speed_mps=args.motion_start_min_speed_mps,
+            motion_start_min_omega_rad_s=args.motion_start_min_omega_rad_s,
+            gril_overrides=gril_overrides or None,
+            solver_mode=args.solver_mode,
+            share_time_offset=not args.per_segment_time_offset,
+            reuse_frontend_runs_dir=args.reuse_frontend_runs,
+            holdout_segment=ho_spec,
+            holdout_inputs_a=ho_groups_a,
+            holdout_inputs_b=ho_groups_b,
+        )
+    else:
+        if (
+            args.dataset_a is None
+            or args.run_dir_a is None
+            or args.dataset_b is None
+            or args.run_dir_b is None
+        ):
+            raise ValueError(
+                "Provide either (--dataset-a --run-dir-a --dataset-b --run-dir-b), "
+                "--segment, or (--input-a --input-b)"
+            )
+        run_joint_dual_calibration(
+            dataset_a=args.dataset_a,
+            run_dir_a=args.run_dir_a,
+            dataset_b=args.dataset_b,
+            run_dir_b=args.run_dir_b,
+            output_dir=args.output_dir,
+            label_a=args.label_a,
+            label_b=args.label_b,
+            mode=args.mode,
+            config=cfg,
+            save_l2l_feature_debug=args.save_l2l_feature_debug,
+        )
+    print(args.output_dir / "calibration_report.html")
+    print(args.output_dir / "customer_summary.yaml")
     print(args.output_dir / "joint_calibration_result.yaml")
+    print(args.output_dir / "metrics.yaml")
     if args.save_l2l_feature_debug:
         print(args.output_dir / "diagnostics" / "l2l_features" / "index.html")
 
@@ -619,14 +1031,83 @@ def _add_calibrate_dual_joint(subparsers) -> None:
         "calibrate-dual-joint",
         help=(
             "Run staged joint 2x L2I + upgraded L2L spatiotemporal calibration "
-            "(v1 anisotropic factor graph, v2 semantic/intensity 3D-FoV L2L, "
-            "v3 turn-window IMU-preintegrated dual-LiDAR BA)"
+            "(single-session or segmented, emitting shared paradigm outputs)"
         ),
     )
-    parser.add_argument("--dataset-a", type=Path, required=True)
-    parser.add_argument("--run-dir-a", type=Path, required=True)
-    parser.add_argument("--dataset-b", type=Path, required=True)
-    parser.add_argument("--run-dir-b", type=Path, required=True)
+    parser.add_argument("--dataset-a", type=Path)
+    parser.add_argument("--run-dir-a", type=Path)
+    parser.add_argument("--dataset-b", type=Path)
+    parser.add_argument("--run-dir-b", type=Path)
+    parser.add_argument(
+        "--segment",
+        action="append",
+        help="Repeatable DATASET_A,RUN_DIR_A,DATASET_B,RUN_DIR_B for multi-segment dual calibration",
+    )
+    parser.add_argument("--input-a", type=Path, action="append")
+    parser.add_argument("--input-b", type=Path, action="append")
+    parser.add_argument("--holdout-a", type=Path, action="append")
+    parser.add_argument("--holdout-b", type=Path, action="append")
+    parser.add_argument(
+        "--holdout-segment",
+        help="Optional DATASET_A,RUN_DIR_A,DATASET_B,RUN_DIR_B for automatic 5-pillar holdout verification",
+    )
+    parser.add_argument(
+        "--input-type",
+        choices=(*supported_input_types(), "canonical"),
+        default="record",
+    )
+    parser.add_argument(
+        "--lidar-topic-a", default="/apollo/sensor/hesai/left_front/PointCloud2"
+    )
+    parser.add_argument(
+        "--lidar-topic-b", default="/apollo/sensor/hesai/right_back/PointCloud2"
+    )
+    parser.add_argument("--imu-topic", default="/apollo/sensor/gnss/imu")
+    parser.add_argument("--scan-lines-a", type=int, default=32)
+    parser.add_argument("--scan-lines-b", type=int, default=32)
+    parser.add_argument("--gril-config-a", type=Path)
+    parser.add_argument("--gril-config-b", type=Path)
+    parser.add_argument("--executable", type=Path)
+    parser.add_argument("--core-record-ingress", type=Path)
+    parser.add_argument("--min-eligible-duration-s", type=float, default=12.0)
+    parser.add_argument("--ikd-rebuild", choices=("async", "sync"), default="sync")
+    parser.add_argument(
+        "--cut-mode", choices=("equal_count", "equal_time"), default="equal_time"
+    )
+    parser.add_argument("--min-cut-points", type=int, default=80)
+    parser.add_argument("--cut-frame-num", type=int)
+    parser.add_argument("--min-effective-features", type=int, default=30)
+    parser.add_argument("--motion-start-min-speed-mps", type=float, default=0.35)
+    parser.add_argument("--motion-start-min-omega-rad-s", type=float, default=0.02)
+    parser.add_argument("--imu-sensor-height", type=float)
+    parser.add_argument("--max-xcorr-lag-s", type=float)
+    parser.add_argument("--max-time-lag-2-s", type=float)
+    parser.add_argument("--rot-init-max-iters", type=int)
+    parser.add_argument("--use-imu-angular-in-acc-cost", action="store_true")
+    parser.add_argument("--skip-secondary-acc-norm", action="store_true")
+    parser.add_argument("--ahrs-imu-hz", type=int, default=100)
+    parser.add_argument(
+        "--ahrs-dt-mode",
+        choices=("package_reset", "continuous"),
+        default="continuous",
+    )
+    parser.add_argument(
+        "--odom-ground-mode", choices=("golden", "disabled"), default="disabled"
+    )
+    parser.add_argument(
+        "--eof-policy", choices=("fail", "calibrate"), default="calibrate"
+    )
+    parser.add_argument(
+        "--solver-mode",
+        choices=("preint", "gril"),
+        default="gril",
+        help=(
+            "Segmented backend estimator: gril (default, v2 semantic L2L + "
+            "anisotropic L2I graph) or preint (windowed SE(3) preintegration)"
+        ),
+    )
+    parser.add_argument("--per-segment-time-offset", action="store_true")
+    parser.add_argument("--reuse-frontend-runs", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--label-a", default="left_front")
     parser.add_argument("--label-b", default="right_back")
@@ -649,6 +1130,191 @@ def _add_calibrate_dual_joint(subparsers) -> None:
     parser.set_defaults(handler=_calibrate_dual_joint)
 
 
+def _calibrate_multi_joint(args: argparse.Namespace) -> None:
+    cfg = JointCalibrationConfig(
+        z_cm_prior_m=args.z_cm_prior_m,
+        max_static_windows=args.max_static_windows,
+        max_turn_windows=args.max_turn_windows,
+    )
+    if args.segment:
+        specs: list[MultiSegmentSpec] = []
+        for idx, seg_str in enumerate(args.segment):
+            # Format: LABEL1=DATASET1:RUN_DIR1,LABEL2=DATASET2:RUN_DIR2[,...]
+            ds_map: dict[str, Path] = {}
+            run_map: dict[str, Path] = {}
+            for item in seg_str.split(","):
+                item = item.strip()
+                if not item or "=" not in item:
+                    raise ValueError(
+                        "--segment expects LABEL1=DATASET1:RUN_DIR1,LABEL2=DATASET2:RUN_DIR2"
+                    )
+                lbl, rest = item.split("=", 1)
+                if ":" not in rest:
+                    raise ValueError(
+                        "--segment entry must have DATASET:RUN_DIR after LABEL="
+                    )
+                ds_s, run_s = rest.split(":", 1)
+                ds_map[lbl.strip()] = Path(ds_s.strip())
+                run_map[lbl.strip()] = Path(run_s.strip())
+            specs.append(
+                MultiSegmentSpec(
+                    segment_id=f"seg_{idx:02d}",
+                    sensor_datasets=ds_map,
+                    sensor_run_dirs=run_map,
+                )
+            )
+        run_joint_multi_calibration_segmented(
+            output_dir=args.output_dir,
+            segments=specs,
+            config=cfg,
+            mode=args.mode,
+            solver_mode=args.solver_mode,
+            share_time_offset=not args.per_segment_time_offset,
+        )
+    elif args.sensor:
+        if not args.executable:
+            raise ValueError("--sensor mode requires --executable")
+        sensors_raw: list[dict[str, object]] = []
+        for s_str in args.sensor:
+            # Format: LABEL,TOPIC,SCAN_LINES,CONFIG,INPUT1[;INPUT2...]
+            parts = [p.strip() for p in s_str.split(",", 4)]
+            if len(parts) != 5:
+                raise ValueError(
+                    "--sensor expects LABEL,TOPIC,SCAN_LINES,CONFIG,INPUT1[;INPUT2...]"
+                )
+            lbl, topic, lines_s, cfg_s, in_s = parts
+            raw_paths = [Path(p.strip()) for p in in_s.split(";") if p.strip()]
+            groups, _ = _resolve_capture_input_groups(raw_paths, args.input_type)
+            sensors_raw.append(
+                {
+                    "label": lbl,
+                    "lidar_topic": topic,
+                    "scan_lines": int(lines_s),
+                    "gril_config": Path(cfg_s),
+                    "inputs": groups,
+                }
+            )
+        gril_overrides = {
+            k: v
+            for k, v in {
+                "imu_sensor_height": args.imu_sensor_height,
+                "max_xcorr_lag_s": args.max_xcorr_lag_s,
+                "max_time_lag_2_s": args.max_time_lag_2_s,
+                "rot_init_max_iters": args.rot_init_max_iters,
+                "use_imu_angular_in_acc_cost": (
+                    True if args.use_imu_angular_in_acc_cost else None
+                ),
+                "skip_secondary_acc_norm": (
+                    True if args.skip_secondary_acc_norm else None
+                ),
+            }.items()
+            if v is not None
+        }
+        run_joint_multi_calibration_segmented(
+            output_dir=args.output_dir,
+            sensors_raw=sensors_raw,
+            input_type=args.input_type,
+            imu_topic=args.imu_topic,
+            executable=args.executable,
+            core_record_ingress=args.core_record_ingress,
+            screening_cfg=SegmentScreeningConfig(
+                min_eligible_duration_s=args.min_eligible_duration_s
+            ),
+            config=cfg,
+            mode=args.mode,
+            solver_mode=args.solver_mode,
+            share_time_offset=not args.per_segment_time_offset,
+            eof_policy=args.eof_policy,
+            ahrs_imu_hz=args.ahrs_imu_hz,
+            ahrs_dt_mode=args.ahrs_dt_mode,
+            odom_ground_mode=args.odom_ground_mode,
+            ikd_rebuild=args.ikd_rebuild,
+            cut_mode=args.cut_mode,
+            min_cut_points=args.min_cut_points,
+            cut_frame_num=args.cut_frame_num,
+            min_effective_features=args.min_effective_features,
+            motion_start_min_speed_mps=args.motion_start_min_speed_mps,
+            motion_start_min_omega_rad_s=args.motion_start_min_omega_rad_s,
+            gril_overrides=gril_overrides or None,
+            reuse_frontend_runs_dir=args.reuse_frontend_runs,
+        )
+    else:
+        raise ValueError(
+            "Provide either --segment or --sensor for calibrate-multi-joint"
+        )
+    print(args.output_dir / "joint_calibration_result.yaml")
+    print(args.output_dir / "metrics.yaml")
+
+
+def _add_calibrate_multi_joint(subparsers) -> None:
+    parser = subparsers.add_parser(
+        "calibrate-multi-joint",
+        help=(
+            "Unified segmented 1..N LiDAR-to-IMU (+ pairwise L2L) calibration "
+            "using windowed SE(3) preintegration and shared 5-pillar paradigm"
+        ),
+    )
+    parser.add_argument(
+        "--segment",
+        action="append",
+        help="Repeatable LABEL1=DATASET1:RUN_DIR1[,LABEL2=DATASET2:RUN_DIR2...]",
+    )
+    parser.add_argument(
+        "--sensor",
+        action="append",
+        help="Repeatable LABEL,TOPIC,SCAN_LINES,CONFIG,INPUT1[;INPUT2...]",
+    )
+    parser.add_argument(
+        "--input-type",
+        choices=(*supported_input_types(), "canonical"),
+        default="record",
+    )
+    parser.add_argument("--imu-topic", default="/apollo/sensor/gnss/imu")
+    parser.add_argument("--executable", type=Path)
+    parser.add_argument("--core-record-ingress", type=Path)
+    parser.add_argument("--min-eligible-duration-s", type=float, default=12.0)
+    parser.add_argument("--ikd-rebuild", choices=("async", "sync"), default="sync")
+    parser.add_argument(
+        "--cut-mode", choices=("equal_count", "equal_time"), default="equal_time"
+    )
+    parser.add_argument("--min-cut-points", type=int, default=80)
+    parser.add_argument("--cut-frame-num", type=int)
+    parser.add_argument("--min-effective-features", type=int, default=30)
+    parser.add_argument("--motion-start-min-speed-mps", type=float, default=0.35)
+    parser.add_argument("--motion-start-min-omega-rad-s", type=float, default=0.02)
+    parser.add_argument("--imu-sensor-height", type=float)
+    parser.add_argument("--max-xcorr-lag-s", type=float)
+    parser.add_argument("--max-time-lag-2-s", type=float)
+    parser.add_argument("--rot-init-max-iters", type=int)
+    parser.add_argument("--use-imu-angular-in-acc-cost", action="store_true")
+    parser.add_argument("--skip-secondary-acc-norm", action="store_true")
+    parser.add_argument("--ahrs-imu-hz", type=int, default=100)
+    parser.add_argument(
+        "--ahrs-dt-mode",
+        choices=("package_reset", "continuous"),
+        default="continuous",
+    )
+    parser.add_argument(
+        "--odom-ground-mode", choices=("golden", "disabled"), default="disabled"
+    )
+    parser.add_argument(
+        "--eof-policy", choices=("fail", "calibrate"), default="calibrate"
+    )
+    parser.add_argument(
+        "--solver-mode",
+        choices=("preint", "gril"),
+        default="preint",
+    )
+    parser.add_argument("--mode", choices=("v1", "v2"), default="v2")
+    parser.add_argument("--per-segment-time-offset", action="store_true")
+    parser.add_argument("--reuse-frontend-runs", type=Path)
+    parser.add_argument("--z-cm-prior-m", type=float)
+    parser.add_argument("--max-static-windows", type=int, default=5)
+    parser.add_argument("--max-turn-windows", type=int, default=4)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.set_defaults(handler=_calibrate_multi_joint)
+
+
 def _screen_segments(args: argparse.Namespace) -> None:
     initial_r = None
     if args.initial_extrinsic_yaml is not None:
@@ -656,7 +1322,7 @@ def _screen_segments(args: argparse.Namespace) -> None:
 
         mat, _, _, _, _ = load_extrinsics_file(str(args.initial_extrinsic_yaml))
         initial_r = mat[:3, :3]
-    cfg = SegmentScreeningConfig(
+    cfg = DiagnosticSegmentScreeningConfig(
         lidar_topic=args.lidar_topic,
         secondary_lidar_topic=args.secondary_lidar_topic,
         imu_topic=args.imu_topic,
@@ -908,6 +1574,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(required=True)
     _add_prepare(subparsers)
     _add_prepare_segment(subparsers)
+    _add_prepare_segments(subparsers)
     _add_dataset_comparison(subparsers)
     _add_result_comparison(subparsers)
     _add_abtest(subparsers)
@@ -915,10 +1582,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_native_batch_run(subparsers)
     _add_native_frontend_trace_run(subparsers)
     _add_native_full_run(subparsers)
+    _add_calibrate_segmented(subparsers)
     _add_full_review(subparsers)
     _add_quality_gates(subparsers)
     _add_dual_diagnostics(subparsers)
     _add_calibrate_dual_joint(subparsers)
+    _add_calibrate_multi_joint(subparsers)
     _add_screen_segments(subparsers)
     _add_calibrate_segments(subparsers)
     _add_calibrate_dual_segments(subparsers)

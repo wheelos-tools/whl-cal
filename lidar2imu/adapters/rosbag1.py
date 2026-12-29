@@ -93,7 +93,7 @@ class Rosbag1Adapter:
     def __init__(self, config: AdapterConfig):
         self.config = config
 
-    def read(self) -> CanonicalDataset:
+    def read(self, *, validate: bool = True) -> CanonicalDataset:
         from rosbags.rosbag1 import Reader
         from rosbags.typesys import Stores, get_typestore
 
@@ -242,5 +242,6 @@ class Rosbag1Adapter:
                 },
             },
         )
-        dataset.validate()
+        if validate:
+            dataset.validate()
         return dataset

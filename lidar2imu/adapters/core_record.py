@@ -68,7 +68,13 @@ def _resolve_executable(config: AdapterConfig) -> Path:
     return executable
 
 
-def _read_interchange(path: Path, config: AdapterConfig, source_files: tuple[str, ...]):
+def _read_interchange(
+    path: Path,
+    config: AdapterConfig,
+    source_files: tuple[str, ...],
+    *,
+    validate: bool = True,
+):
     with path.open("rb") as stream:
         magic = _read_exact(stream, len(_MAGIC))
         if magic not in (_MAGIC, b"GRIL_CANONICAL_NATIVE 2\n"):
@@ -184,7 +190,8 @@ def _read_interchange(path: Path, config: AdapterConfig, source_files: tuple[str
             },
         },
     )
-    dataset.validate()
+    if validate:
+        dataset.validate()
     return dataset
 
 
@@ -194,7 +201,7 @@ class CoreApolloRecordAdapter(InputAdapter):
     def __init__(self, config: AdapterConfig):
         self.config = config
 
-    def read(self) -> CanonicalDataset:
+    def read(self, *, validate: bool = True) -> CanonicalDataset:
         self.config.validate()
         executable = _resolve_executable(self.config)
         record_files = record_paths(self.config)
@@ -215,4 +222,6 @@ class CoreApolloRecordAdapter(InputAdapter):
                 *record_files,
             ]
             subprocess.run(command, check=True)
-            return _read_interchange(interchange_path, self.config, source_files)
+            return _read_interchange(
+                interchange_path, self.config, source_files, validate=validate
+            )

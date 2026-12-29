@@ -61,6 +61,7 @@ class NativeFullRunConfig:
     min_accum_duration_s: float = 0.0
     max_accum_duration_s: float = 0.0
     eof_policy: str = "fail"
+    cleanup_native_input: bool = False
     loaded_dataset: CanonicalDataset | None = None
 
     def resolved_batch_executable(self) -> Path:
@@ -524,12 +525,19 @@ def run_full_native(config: NativeFullRunConfig) -> Path:
             "OMP_NUM_THREADS": "1",
             "OPENBLAS_NUM_THREADS": "1",
         }
-    subprocess.run(
-        build_full_native_command(config, input_path, native_config_path),
-        check=True,
-        cwd=config.output_dir,
-        env=run_env,
-    )
+    try:
+        subprocess.run(
+            build_full_native_command(config, input_path, native_config_path),
+            check=True,
+            cwd=config.output_dir,
+            env=run_env,
+        )
+    finally:
+        native_input_sha256 = (
+            file_sha256(input_path) if input_path.is_file() else ""
+        )
+        if config.cleanup_native_input:
+            input_path.unlink(missing_ok=True)
     for name, path in (
         ("GRIL result", result_path),
         ("full frontend trace", trace_path),
@@ -550,7 +558,8 @@ def run_full_native(config: NativeFullRunConfig) -> Path:
             "dataset": str(dataset_manifest.resolve()),
             "dataset_sha256": file_sha256(dataset_manifest),
             "native_boundary": str(input_path.resolve()),
-            "native_boundary_sha256": file_sha256(input_path),
+            "native_boundary_sha256": native_input_sha256,
+            "native_boundary_retained": not config.cleanup_native_input,
             "native_boundary_schema": "GRIL_NATIVE_DATASET 2",
             "start_scan": config.start_scan,
             "scan_count": config.scan_count,

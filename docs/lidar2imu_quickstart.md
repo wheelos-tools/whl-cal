@@ -395,6 +395,57 @@ plus explicit `z_cm_observable: false` planar nullspace reporting). Pass
 - **`v3` (experimental, LOTO-guarded)**: Turn-window `100 Hz` IMU-preintegrated
   cross-time multi-LiDAR plane BA with LOTO rollback protection.
 
+To calibrate across multiple captures or gap-split segments under the unified
+5-pillar visual paradigm (including explicit dropped-scan ledgers, `<=2 ms`
+hardware scan-jitter tolerance, `3–10 s` static-anchor extraction, and
+`imu(dispatch - measurement)` clock drift audit), pass `--segment` or
+`--input-a` / `--input-b` to `calibrate-dual-joint`, optionally paired with
+`--holdout-a` / `--holdout-b` or `--holdout-segment` for automatic unseen
+5-pillar holdout verification. Dual-LiDAR segmented calibration defaults to
+`--solver-mode gril` (`v2` 4-channel semantic L2L + anisotropic L2I graph,
+lowest static/loop residual on dual rigs), while `--solver-mode preint` runs
+global multi-segment SE(3) IMU preintegration coupled with healthy L2L edges.
+
+### Unified segmented single-LiDAR calibration (`prepare-segments` & `calibrate-segmented`)
+
+For multi-capture or gap/anomaly-affected single-LiDAR sessions, run
+`prepare-segments` to split around non-monotonic point timestamps, gaps, and
+IMU brackets without losing the remainder of a recording:
+
+```bash
+lidar2imu prepare-segments \
+  --input /path/to/capture_01.record.00000 \
+  --input /path/to/capture_02.record.00000 \
+  --output-dir outputs/gril/segmented_audit
+```
+
+Then run `calibrate-segmented` on training and holdout captures, choosing either
+the windowed SE(3) IMU preintegration backend (`--solver-mode preint`, default
+for single-LiDAR segmented calibration, avoiding 2nd-derivative acceleration
+jitter and Patchwork++ ground bias; pass `--per-segment-time-offset` when
+captures exhibit inter-session IMU clock drift) or the GRIL batch baseline
+(`--solver-mode gril`):
+
+```bash
+lidar2imu calibrate-segmented \
+  --input outputs/gril/segmented_audit/segments/seg_00/dataset/dataset.yaml \
+  --input outputs/gril/segmented_audit/segments/seg_01/dataset/dataset.yaml \
+  --holdout-input outputs/gril/segmented_audit/segments/holdout_00/dataset/dataset.yaml \
+  --input-type canonical \
+  --config path/to/config.yaml \
+  --executable third_party/gril_native/build/gril_native_full_frontend \
+  --solver-mode preint --per-segment-time-offset \
+  --output-dir outputs/gril/segmented_preint
+```
+
+Single-LiDAR (`calibrate-segmented`, default `--solver-mode preint`), dual-LiDAR
+(`calibrate-dual-joint`, default `--solver-mode gril` for `v2` semantic L2L
+graph), and general `1..N` multi-LiDAR (`calibrate-multi-joint`, using the
+windowed SE(3) preintegration solver) share anomaly-aware segmentation and the
+`common/evaluation.py` review layout separating customer deliverables
+(`calibration_report.html`, `customer_summary.yaml`, `calibrated_tf.yaml`,
+`extrinsics/`) from developer/debug artifacts (`metrics.yaml`, `diagnostics/`,
+`train_segments/`, `holdout_segments/`, `dual_segments/`, `runs/`).
 ### Multi-segment screening and segmented calibration (`screen-segments`, `calibrate-segments`)
 
 When a capture cannot be recorded as one continuous figure-8 (for example,
@@ -441,7 +492,6 @@ python3 -m lidar2imu.cli calibrate-dual-segments \
   --l2l-extrinsic-yaml /path/to/left_front_right_back_extrinsics.yaml \
   --output-dir outputs/gril/dual_segmented_calib
 ```
-
 ## 5. Review outputs
 
 ```text
