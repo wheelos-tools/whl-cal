@@ -12,23 +12,16 @@ prerequisites, follow the [single-LiDAR quick start](lidar2imu_quickstart.md).
 
 ## Run a joint calibration
 
-Use the same capture path for both sensors when one record contains both
-LiDAR topics. For separate recordings, provide matching input groups with
-overlapping timestamps; A and B groups are paired in order. Provide an
-independent holdout capture; do not reuse calibration segments.
-Replace the example topics, channel counts, and configuration paths with
-values verified for the capture and sensors.
+When both LiDAR topics live in the same record, pass `--input` and `--holdout`
+once. `record_ingress` and `gril_native_full_frontend` are auto-detected from
+their default build paths (or set `GRIL_CORE_RECORD_INGRESS` /
+`GRIL_EXECUTABLE`). Replace the example topics, channel counts, and configs
+with verified values for your rig.
 
 ```bash
-CAPTURE=/data/calibration-capture
-HOLDOUT=/data/independent-holdout
-
 lidar2imu calibrate-dual-joint \
-  --input-a "$CAPTURE" \
-  --input-b "$CAPTURE" \
-  --holdout-a "$HOLDOUT" \
-  --holdout-b "$HOLDOUT" \
-  --input-type record \
+  --input /data/calibration-capture \
+  --holdout /data/independent-holdout \
   --lidar-topic-a /your/lidar/a/topic \
   --lidar-topic-b /your/lidar/b/topic \
   --imu-topic /your/measurement-time/imu/topic \
@@ -36,21 +29,22 @@ lidar2imu calibrate-dual-joint \
   --scan-lines-b 32 \
   --gril-config-a /path/to/lidar_a.yaml \
   --gril-config-b /path/to/lidar_b.yaml \
-  --executable third_party/gril_native/build/gril_native_full_frontend \
-  --core-record-ingress tools/gril_record_core_reader/bazel-bin/record_ingress \
-  --solver-mode gril \
-  --mode v2 \
   --output-dir outputs/gril/example/dual
 ```
 
-The channel counts above are examples, not sensor defaults. For ROS1 bags, set
-`--input-type bag` and omit `--core-record-ingress`. The command accepts
-repeatable `--input-a` and `--input-b` arguments for additional captures;
-numbered record shards are grouped by capture stem.
+The command defaults to `--solver-mode gril --mode v2` (4-channel semantic L2L
++ anisotropic L2I graph) with stabilized frontend defaults and free per-sensor
+time offsets. Only a few optional flags are usually needed:
 
-`gril` is the default backend. `--solver-mode preint` selects the experimental
-windowed preintegration backend and should be evaluated as a candidate against
-the same inputs, holdout, and review criteria.
+| Option | When to use |
+| --- | --- |
+| `--imu-height-m` / `--z-cm-prior-m` | Anchor vertical height on flat roads (otherwise `z_cm_observability` warns). |
+| `--input-a` / `--input-b` (+ `--holdout-a` / `--holdout-b`) | Separate synchronized recordings per sensor instead of one shared record. |
+| `--input-type bag` | Offline ROS1 bag input (no `record_ingress` required). |
+| `--solver-mode preint` | Experimental windowed SE(3) preintegration candidate for comparison against default `gril` `v2`. |
+| `--shared-dual-tau` | Advanced: lock `tau_A = tau_B` only when hardware sync and frontend timing justify it. |
+
+Run `lidar2imu calibrate-dual-joint --help` for full engineering controls.
 
 ## Review the result
 

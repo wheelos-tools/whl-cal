@@ -5,10 +5,10 @@ stability: stable
 
 # LiDAR-to-IMU quick start
 
-This guide prepares one Apollo record capture and runs the single-LiDAR native
-GRIL baseline. For a two-LiDAR rig jointly calibrated to one IMU, use the
-[dual-LiDAR quick start](dual_lidar_imu_quickstart.md). Use one continuous
-capture at a time; do not mix unrelated sessions.
+This guide calibrates one LiDAR against an IMU using the recommended
+segmented workflow (`calibrate-segmented`, default `--solver-mode preint`).
+For two LiDARs sharing an IMU, use the
+[dual-LiDAR quick start](dual_lidar_imu_quickstart.md).
 
 The workflow is offline. ROS is not required for Apollo record conversion or
 ROS1 bag decoding. Live ROS topic subscription is not supported.
@@ -65,59 +65,55 @@ does not install the native build dependencies. See
 [`gril_ros_free_migration.md`](gril_ros_free_migration.md) for migration and
 build constraints.
 
-## 3. Convert one capture to canonical form
+## 3. Run single-LiDAR calibration (recommended default)
 
-Set the input to one record file or a directory containing only its
-continuous numbered shards. Select topics and scan-line count from the
-capture's verified metadata and sensor specification; do not guess them from
-topic names or reuse a profile for a different LiDAR.
+Select the capture topics, physical channel count, and reviewed sensor config.
+Do not guess topics or channel counts from names or reuse another sensor's
+profile. When built at the default paths in step 2, `record_ingress` and
+`gril_native_full_frontend` are auto-detected (or override with
+`--core-record-ingress` / `--executable`, or env vars
+`GRIL_CORE_RECORD_INGRESS` / `GRIL_EXECUTABLE`).
 
 ```bash
 SCAN_LINES=32 # example only; use this LiDAR's verified channel count
-lidar2imu prepare \
-  --input /path/to/one-capture \
-  --input-type record \
-  --core-record-ingress tools/gril_record_core_reader/bazel-bin/record_ingress \
+lidar2imu calibrate-segmented \
+  --input /path/to/calibration-capture \
+  --holdout-input /path/to/independent-holdout \
   --lidar-topic /your/lidar/topic \
   --imu-topic /your/measurement-time/imu/topic \
   --scan-lines "$SCAN_LINES" \
-  --output-dir outputs/gril/example/dataset
+  --config /path/to/reviewed-sensor-config.yaml \
+  --output-dir outputs/gril/example/single
 ```
 
-For ROS1 bags, use `--input-type bag` and omit `--core-record-ingress`.
-This reads bag files offline; it does not start ROS.
-
-Before calibration, inspect `dataset/input_contract.yaml` and confirm:
-
-- the selected topics and frame IDs match the capture;
-- LiDAR and IMU timestamps have known measurement-time provenance;
-- scan ordering, continuity, point-time units, ring mapping, and scan-line
-  count are valid;
-- any supplied static-transform graph is resolved and its direction is known;
-  if none is supplied, use a reviewed sensor-frame and mounting specification;
-- no parser warnings or rejected samples remain unexplained.
-
-`verdict: accepted` checks canonical input structure; it does not certify
-calibration readiness, ring assignment, clock provenance, motion observability,
-or extrinsic accuracy. Do not infer missing frame or mounting information from
-the calibration result.
+`calibrate-segmented` automatically splits around gaps, screens segments,
+runs the default `--solver-mode preint` windowed SE(3) IMU preintegration
+backend, evaluates the holdout, and writes review artifacts. For flat-road
+captures, pass `--imu-sensor-height <measured-m>` to anchor vertical height.
+For ROS1 bags, add `--input-type bag`. Run `lidar2imu calibrate-segmented --help`
+for advanced frontend options (note: `calibrate-segmented` currently retains
+legacy frontend defaults unless overridden; see
+`.agents/knowledge/lidar2imu_research.md`).
 
 For Apollo LiDAR records, `measurement_time` is scan-end metadata; the adapter
 uses the minimum per-point timestamp as the canonical scan origin and stores
 point offsets relative to it. Do not replace measurement timestamps with host
-publication headers. Re-audit this contract for every capture and adapter.
+publication headers.
 
-If any frame, unit, ring, or clock convention is ambiguous, stop and resolve
-the input contract before running GRIL. Adapter equivalence is required when
-changing an adapter or input path; see
-[`lidar2imu/07_gril_baseline.md`](lidar2imu/07_gril_baseline.md).
+## 4. Frozen GRIL equivalence baseline (optional)
 
-## 4. Run native GRIL
-
-Use a reviewed sensor configuration. The configuration, executable, and
-canonical dataset must match the sensor and frames in the input contract.
+Use `prepare` + `run-native` only for single-segment debugging or ROS-free
+GRIL migration equivalence checks against the frozen baseline:
 
 ```bash
+lidar2imu prepare \
+  --input /path/to/one-capture \
+  --input-type record \
+  --lidar-topic /your/lidar/topic \
+  --imu-topic /your/measurement-time/imu/topic \
+  --scan-lines "$SCAN_LINES" \
+  --output-dir outputs/gril/example/dataset
+
 lidar2imu run-native \
   --input outputs/gril/example/dataset \
   --input-type canonical \
@@ -126,21 +122,20 @@ lidar2imu run-native \
   --output-dir outputs/gril/example/run_01
 ```
 
-`canonical` skips extraction only; it still runs the GRIL frontend and solver.
-For a repeatability check, run the same dataset, configuration, executable,
-and gap policy into separate directories. Do not select only the best run.
+Inspect `dataset/input_contract.yaml` before running GRIL; `verdict: accepted`
+checks canonical structure only, not ring accuracy, clock provenance,
+observability, or extrinsic accuracy. Adapter equivalence rules are in
+[`lidar2imu/07_gril_baseline.md`](lidar2imu/07_gril_baseline.md).
 
 ## 5. Review the result
 
-Read `customer_summary.yaml` and `manifest.yaml`, then inspect the native
-result and traces. Review the input contract, frontend stability, motion
-excitation, parameter observability, repeatability, and independent holdout
-evidence. The
-[calibration review guide](calibration_review_guide.md) lists the artifacts
-and acceptance criteria.
+For `calibrate-segmented`, open `customer_summary.yaml` and
+`calibration_report.html` first, then inspect `review_figures/` and
+`diagnostics/`. Do not treat solver convergence or a passing holdout alone as
+`release_ready: true` when required gates warn.
 
-Post-run gates do not change solver behavior. A basic repeatability report can
-be generated with:
+For `run-native`, read `customer_summary.yaml`, `manifest.yaml`, and traces.
+Post-run repeatability can be checked without altering solver behavior:
 
 ```bash
 lidar2imu evaluate-quality-gates \
@@ -150,10 +145,8 @@ lidar2imu evaluate-quality-gates \
   --output outputs/gril/example/quality_gates.yaml
 ```
 
-This command alone is not a release verdict: include distinct seed and
-non-overlapping window runs plus an independent holdout trace for a complete
-review. Solver success, low cost, or agreement with an initialization prior
-does not establish physical accuracy.
+Include distinct seed, window, and independent holdout runs for a complete
+review. See the [calibration review guide](calibration_review_guide.md).
 
 ## Further reading
 

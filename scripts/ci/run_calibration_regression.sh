@@ -94,8 +94,8 @@ fi
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 LIDAR2IMU_BIN="${LIDAR2IMU_BIN:-lidar2imu}"
-EXECUTABLE="${GRIL_EXECUTABLE:-third_party/gril_native/build/gril_native_full_frontend}"
-CORE_INGRESS="${CORE_RECORD_INGRESS:-tools/gril_record_core_reader/bazel-bin/record_ingress}"
+EXECUTABLE="${GRIL_EXECUTABLE:-}"
+CORE_INGRESS="${CORE_RECORD_INGRESS:-}"
 
 mkdir -p "$output_dir"
 
@@ -113,10 +113,8 @@ run_dual() {
   candidate="${output_dir}/candidate"
   local cmd=(
     "$LIDAR2IMU_BIN" calibrate-dual-joint
-    --input-a "$capture"
-    --input-b "$capture"
-    --holdout-a "$holdout"
-    --holdout-b "$holdout"
+    --input "$capture"
+    --holdout "$holdout"
     --input-type "$input_type"
     --lidar-topic-a "$lidar_topic_a"
     --lidar-topic-b "$lidar_topic_b"
@@ -125,12 +123,14 @@ run_dual() {
     --scan-lines-b "$scan_lines_b"
     --gril-config-a "$gril_config_a"
     --gril-config-b "$gril_config_b"
-    --executable "$EXECUTABLE"
     --solver-mode "$solver_mode"
     --mode v2
     --output-dir "$candidate"
   )
-  if [[ "$input_type" == "record" ]]; then
+  if [[ -n "$EXECUTABLE" ]]; then
+    cmd+=(--executable "$EXECUTABLE")
+  fi
+  if [[ -n "$CORE_INGRESS" ]]; then
     cmd+=(--core-record-ingress "$CORE_INGRESS")
   fi
   "${cmd[@]}"

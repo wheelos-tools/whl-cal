@@ -10,6 +10,13 @@
   `calibration_report.html`, UTF-8 `customer_summary.yaml`, and isolated
   `diagnostics/` + `train_segments/` / `dual_segments/` intermediates).
 - **Default solver split (verified across Hongqi, Zhongce, and Zhongji captures)**:
+  - **CLI UX note**: `calibrate-segmented` (`--executable`) and
+    `calibrate-dual-joint` (`--executable`, `--core-record-ingress`) auto-detect
+    default repo binaries (or `GRIL_EXECUTABLE` / `GRIL_CORE_RECORD_INGRESS`),
+    and `calibrate-dual-joint` accepts `--input` / `--holdout` shorthand for
+    shared records. `calibrate-segmented` still keeps legacy frontend defaults
+    (`equal_count`, `golden`, `200 Hz`, `package_reset`, `50 s`); align them
+    only after full multi-dataset regression.
   - **Single-LiDAR (`calibrate-segmented`) defaults to `--solver-mode preint`**:
     windowed `SE(3)` IMU preintegration (`lidar2imu/algorithms/preint_calib.py`)
     avoids GRIL's noisy 2nd-order velocity differentiation and `Patchwork++`

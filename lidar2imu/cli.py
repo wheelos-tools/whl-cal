@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 import yaml
@@ -65,6 +66,32 @@ from lidar2imu.reference.gril.identity import REFERENCE
 from lidar2imu.reference.gril.runner import ReferenceRunConfig, run_reference
 from lidar2imu.segmentation import SegmentScreeningConfig, prepare_segmented_inputs
 from lidar2imu.segments import extract_segment
+
+
+def _default_gril_executable() -> Path:
+    return (
+        Path(__file__).resolve().parents[1]
+        / "third_party"
+        / "gril_native"
+        / "build"
+        / "gril_native_full_frontend"
+    )
+
+
+def _resolve_gril_executable(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit
+    env_exec = os.environ.get("GRIL_EXECUTABLE")
+    if env_exec:
+        return Path(env_exec)
+    candidate = _default_gril_executable()
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    raise FileNotFoundError(
+        "Native GRIL executable is required; build "
+        "third_party/gril_native/build/gril_native_full_frontend and pass "
+        "--executable or set GRIL_EXECUTABLE"
+    )
 
 
 def _write_yaml(value: dict, path: Path | None) -> None:
@@ -710,10 +737,11 @@ def _add_prepare_segments(subparsers) -> None:
 
 
 def _calibrate_segmented(args: argparse.Namespace) -> None:
+    executable = _resolve_gril_executable(args.executable)
     multi_batch_exec = (
         args.multi_batch_executable
         if args.multi_batch_executable is not None
-        else args.executable.with_name("gril_native_multi_batch")
+        else executable.with_name("gril_native_multi_batch")
     )
     screening = SegmentScreeningConfig(
         max_lidar_gap_s=args.max_lidar_gap_s,
@@ -724,7 +752,7 @@ def _calibrate_segmented(args: argparse.Namespace) -> None:
     )
     cfg = SegmentedCalibConfig(
         gril_config=args.config,
-        full_frontend_executable=args.executable,
+        full_frontend_executable=executable,
         multi_batch_executable=multi_batch_exec,
         batch_executable=args.batch_executable,
         core_record_ingress=args.core_record_ingress,
@@ -798,7 +826,11 @@ def _add_calibrate_segmented(subparsers) -> None:
     )
     parser.add_argument("--core-record-ingress", type=Path)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--executable", type=Path, required=True)
+    parser.add_argument(
+        "--executable",
+        type=Path,
+        help="Native GRIL executable (auto-detected from build path or GRIL_EXECUTABLE).",
+    )
     parser.add_argument("--batch-executable", type=Path)
     parser.add_argument("--multi-batch-executable", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -915,16 +947,23 @@ def _calibrate_dual_joint(args: argparse.Namespace) -> None:
             share_time_offset=not args.per_segment_time_offset,
             holdout_segment=ho_spec,
         )
-    elif args.input_a and args.input_b:
-        if not args.gril_config_a or not args.gril_config_b or not args.executable:
+    elif args.input or (args.input_a and args.input_b):
+        if args.input and (args.input_a or args.input_b):
+            raise ValueError("Do not combine --input with --input-a/--input-b")
+        if args.holdout and (args.holdout_a or args.holdout_b):
+            raise ValueError("Do not combine --holdout with --holdout-a/--holdout-b")
+        inputs_a = args.input if args.input else args.input_a
+        inputs_b = args.input if args.input else args.input_b
+        holdouts_a = args.holdout if args.holdout else args.holdout_a
+        holdouts_b = args.holdout if args.holdout else args.holdout_b
+        if not args.gril_config_a or not args.gril_config_b:
             raise ValueError(
-                "--input-a/--input-b segmented mode requires --gril-config-a, "
-                "--gril-config-b, and --executable"
+                "--input/--input-a/--input-b segmented mode requires "
+                "--gril-config-a and --gril-config-b"
             )
-        groups_a, labels_a = _resolve_capture_input_groups(
-            args.input_a, args.input_type
-        )
-        groups_b, _ = _resolve_capture_input_groups(args.input_b, args.input_type)
+        executable = _resolve_gril_executable(args.executable)
+        groups_a, labels_a = _resolve_capture_input_groups(inputs_a, args.input_type)
+        groups_b, _ = _resolve_capture_input_groups(inputs_b, args.input_type)
         gril_overrides = {
             k: v
             for k, v in {
@@ -942,13 +981,13 @@ def _calibrate_dual_joint(args: argparse.Namespace) -> None:
             if v is not None
         }
         ho_groups_a = (
-            _resolve_capture_input_groups(args.holdout_a, args.input_type)[0]
-            if args.holdout_a
+            _resolve_capture_input_groups(holdouts_a, args.input_type)[0]
+            if holdouts_a
             else None
         )
         ho_groups_b = (
-            _resolve_capture_input_groups(args.holdout_b, args.input_type)[0]
-            if args.holdout_b
+            _resolve_capture_input_groups(holdouts_b, args.input_type)[0]
+            if holdouts_b
             else None
         )
         ho_spec = None
@@ -977,7 +1016,7 @@ def _calibrate_dual_joint(args: argparse.Namespace) -> None:
             scan_lines_b=args.scan_lines_b,
             gril_config_a=args.gril_config_a,
             gril_config_b=args.gril_config_b,
-            executable=args.executable,
+            executable=executable,
             core_record_ingress=args.core_record_ingress,
             screening_cfg=SegmentScreeningConfig(
                 min_eligible_duration_s=args.min_eligible_duration_s
@@ -1014,7 +1053,7 @@ def _calibrate_dual_joint(args: argparse.Namespace) -> None:
         ):
             raise ValueError(
                 "Provide either (--dataset-a --run-dir-a --dataset-b --run-dir-b), "
-                "--segment, or (--input-a --input-b)"
+                "--segment, --input, or (--input-a --input-b)"
             )
         if args.solver_mode == "preint":
             ho_spec = None
@@ -1088,6 +1127,18 @@ def _add_calibrate_dual_joint(subparsers) -> None:
         "--segment",
         action="append",
         help="Repeatable DATASET_A,RUN_DIR_A,DATASET_B,RUN_DIR_B for multi-segment dual calibration",
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        action="append",
+        help="Shared capture path for both LiDARs (shorthand for --input-a/--input-b).",
+    )
+    parser.add_argument(
+        "--holdout",
+        type=Path,
+        action="append",
+        help="Shared independent holdout path (shorthand for --holdout-a/--holdout-b).",
     )
     parser.add_argument("--input-a", type=Path, action="append")
     parser.add_argument("--input-b", type=Path, action="append")

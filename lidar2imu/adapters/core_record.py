@@ -55,6 +55,16 @@ def _resolve_executable(config: AdapterConfig) -> Path:
         if configured:
             executable = Path(configured)
     if executable is None:
+        repo_default = (
+            Path(__file__).resolve().parents[2]
+            / "tools"
+            / "gril_record_core_reader"
+            / "bazel-bin"
+            / "record_ingress"
+        )
+        if repo_default.is_file() and os.access(repo_default, os.X_OK):
+            executable = repo_default
+    if executable is None:
         raise FileNotFoundError(
             "C++ record ingress executable is required; build "
             "tools/gril_record_core_reader:record_ingress and pass "

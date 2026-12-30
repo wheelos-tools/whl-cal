@@ -856,13 +856,84 @@ class SegmentedParadigmTests(unittest.TestCase):
                 "cap0",
                 "--config",
                 "cfg.yaml",
-                "--executable",
-                "exe",
                 "--output-dir",
                 "out_def",
             ]
         )
         self.assertEqual(args_single_default.solver_mode, "preint")
+        self.assertIsNone(args_single_default.executable)
+
+        args_dual_short = parser.parse_args(
+            [
+                "calibrate-dual-joint",
+                "--input",
+                "cap0",
+                "--holdout",
+                "ho0",
+                "--gril-config-a",
+                "a.yaml",
+                "--gril-config-b",
+                "b.yaml",
+                "--output-dir",
+                "out_dual_short",
+            ]
+        )
+        self.assertEqual(args_dual_short.input, [Path("cap0")])
+        self.assertEqual(args_dual_short.holdout, [Path("ho0")])
+        self.assertIsNone(args_dual_short.executable)
+
+        from unittest.mock import patch
+
+        from lidar2imu import cli as lidar2imu_cli
+        from lidar2imu.adapters import core_record
+        from lidar2imu.adapters.base import AdapterConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "gril_native_full_frontend"
+            fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_exe.chmod(0o755)
+            with patch.object(
+                lidar2imu_cli, "_default_gril_executable", return_value=fake_exe
+            ):
+                with patch.dict("os.environ", {}, clear=True):
+                    self.assertEqual(
+                        lidar2imu_cli._resolve_gril_executable(None), fake_exe
+                    )
+            with patch.dict("os.environ", {"GRIL_EXECUTABLE": str(fake_exe)}):
+                self.assertEqual(lidar2imu_cli._resolve_gril_executable(None), fake_exe)
+
+            with patch.dict("os.environ", {}, clear=True):
+                with self.assertRaises(ValueError):
+                    lidar2imu_cli._calibrate_dual_joint(
+                        parser.parse_args(
+                            [
+                                "calibrate-dual-joint",
+                                "--input",
+                                "cap0",
+                                "--input-a",
+                                "cap_a",
+                                "--input-b",
+                                "cap_b",
+                                "--gril-config-a",
+                                "a.yaml",
+                                "--gril-config-b",
+                                "b.yaml",
+                                "--output-dir",
+                                str(Path(tmp) / "out"),
+                            ]
+                        )
+                    )
+
+            cfg_in = AdapterConfig(
+                inputs=(str(fake_exe),),
+                lidar_topic="/lidar",
+                imu_topic="/imu",
+                scan_lines=32,
+                core_record_ingress=fake_exe,
+            )
+            self.assertEqual(
+                core_record._resolve_executable(cfg_in), fake_exe.resolve()
+            )
         args_multi = parser.parse_args(
             [
                 "calibrate-multi-joint",
