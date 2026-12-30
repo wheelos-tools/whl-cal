@@ -164,7 +164,7 @@ The final match view refers to the last *optimized* stage, not a failed trailing
 stage or a post-hoc Open3D nearest-neighbor evaluation.
 
 Artifact definitions and usage are in the
-[feature-debug quick start](lidar2lidar_quickstart.md#4-面元柱棱线与实际匹配调试).
+[feature-debug quick start](lidar2lidar_quickstart.md).
 
 ## 2. Implemented commands
 
@@ -505,7 +505,7 @@ and turn-window `100 Hz` IMU-preintegrated BA in
 
 Validated on:
 
-- `/home/wfh/01code/apollo-lite/data/bag/record_data_0402`
+- `$HOME/path/to/source`
 
 Default run characteristics:
 

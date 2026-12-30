@@ -21,7 +21,7 @@ Recommended baseline:
 5. You know which LiDAR vendor launch matches the vehicle.
 
 For Apollo host/container startup, refer to the quick-start flow in
-`/home/humble/01code/apollo-base/README.md`.
+`$HOME/path/to/source`.
 
 ## 2. Start the Apollo modules needed for calibration
 
@@ -29,7 +29,7 @@ The exact LiDAR launch depends on the installed sensor vendor, but the common
 calibration stack is:
 
 ```bash
-cd /home/humble/01code/apollo-base
+cd $HOME/path/to/source
 
 # static TF
 bash scripts/transform.sh start
@@ -100,7 +100,7 @@ This is the same recorder setup used by Apollo's `scripts/record_bag.sh`.
 If you prefer Apollo's wrapper:
 
 ```bash
-cd /home/humble/01code/apollo-base
+cd $HOME/path/to/source
 bash scripts/record_bag.sh start
 ```
 
@@ -199,7 +199,7 @@ Before running any solver:
 
 ```bash
 RECORD_DIR=/path/to/record_dir
-cd /home/humble/01code/whl-cal
+cd $HOME/path/to/source
 source .venv/bin/activate
 lidar2lidar-topics "$RECORD_DIR"
 ```

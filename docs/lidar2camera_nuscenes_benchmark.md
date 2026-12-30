@@ -55,7 +55,7 @@ The current implementation reads the OpenDataLab-style layout directly from the
 local filesystem, for example:
 
 ```text
-/mnt/synology/nuScenes/OpenDataLab___nuScenes/raw/Trainval/train/
+/path/to/local-data
   nuscenes_infos_val.pkl
   samples/
   sweeps/
@@ -71,7 +71,7 @@ The loader currently expects the new `data_list` schema in
 
 ```bash
 lidar2camera-nuscenes-benchmark \
-  --info-path /mnt/synology/nuScenes/OpenDataLab___nuScenes/raw/Trainval/train/nuscenes_infos_val.pkl \
+  --info-path /path/to/local-data \
   --camera-names CAM_FRONT \
   --sample-limit 8 \
   --rotation-perturb-deg 0.5,1.0,2.0 \
@@ -87,7 +87,7 @@ need to be?"
 
 ```bash
 lidar2camera-nuscenes-precision-audit \
-  --info-path /mnt/synology/nuScenes/OpenDataLab___nuScenes/raw/Trainval/train/nuscenes_infos_val.pkl \
+  --info-path /path/to/local-data \
   --camera-names CAM_FRONT \
   --sample-limit 4 \
   --translation-magnitudes-m 0.01,0.02,0.05,0.10 \
@@ -132,7 +132,7 @@ If you want two clean output directories for side-by-side review:
 
 ```bash
 lidar2camera-nuscenes-split-benchmark \
-  --info-path /mnt/synology/nuScenes/OpenDataLab___nuScenes/raw/Trainval/train/nuscenes_infos_val.pkl \
+  --info-path /path/to/local-data \
   --camera-names CAM_FRONT \
   --sample-limit 4 \
   --output-dir outputs/lidar2camera/nuscenes_split_benchmark

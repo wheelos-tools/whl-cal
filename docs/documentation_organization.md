@@ -21,6 +21,14 @@ The former top-level `context/` collection has been moved into
 `.agents/knowledge/` or `.agents/notes/` according to its role. Do not recreate
 a parallel context tree.
 
+## Language and examples
+
+- Write maintained user-facing documentation in English.
+- Keep the repository README concise and route users to one canonical
+  quick-start guide per workflow instead of duplicating full command manuals.
+- Use portable placeholders in examples; do not include workstation paths,
+  private captures, or generated local output as required inputs.
+
 ## Updating documentation
 
 When behavior, a CLI interface, a default, or an output contract changes:

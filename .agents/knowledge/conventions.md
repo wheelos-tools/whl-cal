@@ -11,6 +11,7 @@ Read before adding APIs, artifacts, transforms, metrics, tests, or documentation
 - Match existing names, typing, formatting, and error-reporting patterns.
 - Update the matching overview, quick start, and design document when behavior changes.
 - Use the smallest CLI validation that directly exercises the changed behavior.
+- For regression/CI or external agent validation, use `tools/lidar2imu/compare_regression.py` via `scripts/ci/run_calibration_regression.sh`; run unit tests with `python3 -m pytest -q --ignore=tests/test_calibration_summaries.py tests/` (include `test_calibration_summaries.py` when `cv2` is installed).
 
 ## Do NOTs
 - Do not silently return success-shaped fallback results.

@@ -1,7 +1,6 @@
 ---
 audience: user
 stability: stable
-P26-05-25
 ---
 
 # Calibration run, review, and visualization guide
@@ -253,9 +252,14 @@ print(d["next_action"])
 PY
 ```
 
-The native GRIL customer summary is always `review_required` today and is not
-a physical-accuracy acceptance. Use the post-run quality-gate report and
-independent evidence for research/release review.
+The native `run-native` customer summary is always `review_required` today
+and is not a physical-accuracy acceptance. Segmented and dual-LiDAR runs
+(`calibrate-dual-joint`, `calibrate-segmented`) emit `metrics.yaml`,
+`review_figures/*.png`, and `debug/debug_index.yaml`; consolidated review
+bundles may place `metrics.yaml`, `acceptance_report.yaml`, and
+`imu2base_report.yaml` under `debug/`. Use the
+[regression and agent validation guide](regression_ci_and_agent_validation.md)
+for automated baseline comparison and logic-consistency auditing.
 
 ### LiDAR↔Camera
 

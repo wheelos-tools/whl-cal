@@ -155,6 +155,26 @@ float64 per-point time rather than 0827's relative float32 field. These are
     `outputs/gril/stage2b_stabilization_20261120/exp2_windows_holdout/` and
     `outputs/gril/stage2b_stabilization_20261120/diagnostics/`.
 
+### Dual-LiDAR preint regression baseline (`review_required`)
+
+- Latest retained consolidated dual-LiDAR `preint_joint` review bundle (5/5
+  segments, coverage `1.0`, `0` dropped scans, independent holdout `accepted`):
+  - Holdout pillars: P1 wall gap `5.12 cm`, P2 common-mode blur inflation
+    `1.328×`, P3 loop `0.326° / 3.87 cm`, P4 inter-LiDAR normal `0.257°` and
+    tilt bias `0.596°`, P5 gyro RMSE `0.0130 / 0.0127 rad/s` and active-turn
+    velocity-gap reduction `95.29%`.
+  - Release verdict remains `review_required` (`release_ready: false`):
+    required `cross_segment_consistency` warns (`A: 2.77° / 0.82 m`,
+    `B: 3.77° / 0.71 m`; `4/15` healthy L2L edges), advisory
+    `z_cm_observability` warns (`prior_anchored_planar_nullspace`), and
+    `imu2base_report.yaml` is `needs_attention` (`lidar_z_coplanarity_cm:
+    5.09 cm > 5.0 cm`; gravity/GNSS/straight-motion cross-checks skipped).
+  - Do not treat `joint_calibration_result.yaml` `verdict: accepted`
+    (`verdict_scope: common_mode_excitation_only`) as overall release
+    acceptance. Use `tools/lidar2imu/compare_regression.py` to enforce this
+    invariant and track regressions across both `diagnostics/` and `debug/`
+    layouts.
+
 ### Gravity source
 
 - pose-derived gravity is the current default

@@ -14,7 +14,8 @@ Start with [the knowledge index](.agents/knowledge/README.md) for engineering co
 - Install: `python3 -m venv .venv && source .venv/bin/activate && pip install -e .`
 - Lint: `black --check . && isort --check-only . && flake8 .`
 - Build: `python -m pip install -e .`
-- Test: no unit suite; run the smallest relevant CLI smoke command from the matching skill or quick start.
+- Test: `python3 -m pytest -q --ignore=tests/test_calibration_summaries.py tests/` (requires `lidar2imu`, `lidar2lidar`, `diagnostics` extras; include `test_calibration_summaries.py` when `cv2` is installed), plus the smallest relevant CLI smoke command.
+- Regression / agent validation: `scripts/ci/run_calibration_regression.sh` (`--mode audit | dual | agent`; see `docs/regression_ci_and_agent_validation.md`).
 
 ## Principles & Anti-Patterns
 - **DO**: read the relevant source, quick start, knowledge file, and skill before changing behavior.

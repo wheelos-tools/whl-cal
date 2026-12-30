@@ -32,6 +32,10 @@ bazel build \
   //:record_ingress
 ```
 
+This table records the frozen Bazel 7.6.2 baseline. The current workspace pins
+Bazel 8.8.1 in `.bazelversion` and uses `bazelisk build --nocheck_visibility`;
+see [`tools/gril_record_core_reader/README.md`](../tools/gril_record_core_reader/README.md).
+
 The checked-out Core repository had no modified tracked files when recorded.
 It contained unrelated untracked files; they are not part of the Core source
 revision or this baseline.
@@ -90,7 +94,7 @@ before running the solver:
 
 ```bash
 lidar2imu prepare \
-  --input /mnt/synology/weilan/lidar2imu/0827 \
+  --input /path/to/local-data \
   --input-type record \
   --core-record-ingress tools/gril_record_core_reader/bazel-bin/record_ingress \
   --lidar-topic /apollo/sensor/vanjeelidar/up/PointCloud2 \

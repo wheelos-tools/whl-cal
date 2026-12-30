@@ -1,56 +1,44 @@
-# C++ GRIL Apollo record ingress
+# Apollo record ingress for GRIL
 
-This Bzlmod workspace builds `record_ingress`, the C++ Apollo `.record`
-adapter for GRIL. It uses `wheelos_core::RecordReader` and the record-provided
-protobuf descriptors to decode protobuf LiDAR, IMU, and static TF data, and
-includes bounds-checked FlatBuffer decoding for
-`::apollo::drivers::flat::PointCloud` (`modules/common_msgs/sensor_msgs/pointcloud.fbs`
-wire layout). The output is a
-versioned canonical interchange file; the Python adapter loads it into the
-existing canonical model and writes the established NPZ/YAML artifacts. GRIL
-preprocessing and optimization are not part of this adapter.
-
-Interchange v2 appends three signed-int64 nanosecond arrays after IMU values
-and before transforms: LiDAR `measurement_time` (scan end), LiDAR publication
-header, IMU independent publication header. Zero means unavailable; an IMU
-header used as measurement fallback is not independent publication evidence.
-Canonical scan starts, point offsets and IMU measurement signals are unchanged.
-The Python reader also accepts v1 (without these arrays); canonical schema 1
-stores them as optional NPZ fields. See the
-[clock contract](../../docs/lidar2imu_quickstart.md#measurement-clocks-and-publication-time)
-before replaying different sensor epochs.
+`record_ingress` decodes Apollo `.record` LiDAR, IMU, and static-TF messages
+through `wheelos_core::RecordReader`. It writes the versioned canonical
+interchange consumed by the Python `lidar2imu` adapter. It does not run GRIL
+or alter calibration behavior.
 
 ## Build
 
-Build against the local `apollo-lite/pkgs/core` checkout:
+The Bazel target requires [Bazelisk](https://github.com/bazelbuild/bazelisk#installation)
+(Bazel 8.8.1 is pinned in `.bazelversion`) and a local
+`apollo-lite/pkgs/core` checkout that provides `wheelos_core`. That source is
+not vendored in this repository:
 
 ```bash
+APOLLO_LITE_CORE=/path/to/apollo-lite/pkgs/core
 cd tools/gril_record_core_reader
-bazel build \
-  --override_module=wheelos_core=/path/to/apollo-lite/pkgs/core \
-  //:record_ingress
+bazelisk build --nocheck_visibility \
+  --override_module=wheelos_core="$APOLLO_LITE_CORE" //:record_ingress
+cd ../..
 ```
 
-## Prepare an Apollo record dataset
+The local Core target exposes its protobuf factory as an internal API, which
+this adapter consumes. Keep `--nocheck_visibility` scoped to this build; do not
+set it globally.
 
-From the repository root:
+The executable is written to
+`tools/gril_record_core_reader/bazel-bin/record_ingress`.
 
-```bash
-lidar2imu prepare \
-  --input /path/to/capture \
-  --input-type record \
-  --core-record-ingress tools/gril_record_core_reader/bazel-bin/record_ingress \
-  --lidar-topic /apollo/sensor/vanjeelidar/up/PointCloud2 \
-  --imu-topic /apollo/sensor/gnss/imu \
-  --scan-lines 16 \
-  --output-dir outputs/gril/capture01/dataset
-```
+## Use
 
-Compare the result with a trusted canonical conversion before calibration.
-The pinned 0827 input, exact `wheelos_core` revision, hashes, timings, and
-review-only result are recorded in
-[`docs/lidar2imu_wheelos_core_baseline.md`](../../docs/lidar2imu_wheelos_core_baseline.md).
+Choose LiDAR and IMU topics from the capture's metadata, verify the IMU
+measurement-time source, and use the physical LiDAR channel count. Then follow
+the [LiDAR-to-IMU quick start](../../docs/lidar2imu_quickstart.md) to prepare
+and audit the canonical input before calibration.
 
-The C++ adapter is the sole Apollo record ingress registered for GRIL; there is
-no Python record-decoding fallback. ROS1 `.bag` remains a separate offline
-adapter. Neither path starts or requires a ROS runtime.
+The interchange preserves LiDAR measurement time, publication headers, and
+IMU publication evidence separately when available. Canonical scan origins
+and per-point offsets follow the adapter's input contract. Do not substitute
+host publication time for measurement time.
+
+Apollo record input has no Python-decoding fallback in the `lidar2imu`
+adapter. ROS1 bags use the separate offline `rosbags` adapter and do not
+require this executable or a ROS runtime.
