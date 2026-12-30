@@ -10,6 +10,38 @@ This guide explains how to do a minimal validation run, how to read the output
 artifacts, how to judge the metrics, and which visualization files matter for
 each calibration module.
 
+## 0. Three-tier diagnostic and visualization principle
+
+All calibration modules separate outputs into **three explicit layers** so a
+reviewer can judge result quality in seconds without wading through raw solver
+dumps (following industry review conventions from Kalibr, Open3D, Autoware,
+and Apollo):
+
+| Tier | Audience & purpose | Allowed artifacts | Layout rule |
+| --- | --- | --- | --- |
+| **Tier 1 — Deliverable & 10-second visual verdict** | Users, integration, release sign-off | `calibration_report.html`, `customer_summary.yaml`, `calibrated_tf.yaml`, `extrinsics/`, `review_figures/*.png` | **Clean, zero-clutter.** `review_figures/` contains **PNGs only** (no YAML/CSV/JSON). HTML leads with verdict banner, headline KPIs, embedded PNG gallery, and plain-language actions. |
+| **Tier 2 — On-demand 3D visual check** | Manual spot-check before promotion or when a gate warns | `pointclouds/*.pcd` / `*.ply` | Colored point clouds in a **single common frame** (`base_link` or `imu`), collapsed behind `<details>` in HTML and opened only on demand. |
+| **Tier 3 — Engineering debug & deep metrics** | Algorithm developers, root-cause analysis, CI | `metrics.yaml`, `diagnostics/*.yaml`, `diagnostics/*.csv`, `analysis_details.yaml`, `l2l_edges.yaml`, `window_screening.yaml`, `runs/`, `train_segments/`, `holdout_segments/`, intermediate stage extrinsics | Strictly quarantined from `review_figures/` and collapsed under `<details>` in user-facing HTML. Never mix raw solver traces into customer summaries. |
+
+### How to judge quality fast (10-second visual checklist)
+
+1. **`base_link -> imu` / 4-corner rig (`imu2base_review.png`, 2×3 board)** — must show **real fused static point clouds (all 4 corners when available)**, **vehicle chassis outline**, **`base_link` RFU axes**, **`imu_link` axes**, and **all 4 corner LiDAR coordinate axes** across:
+   - **A. BEV (X-Y)**: walls are crisp single lines (no double-wall ghosting); chassis outline matches vehicle silhouette; `imu_link` offset matches physical tape measure; gold box highlights ROI (D).
+   - **B. Side elevation (Y-Z)**: ground lies flat on **`Z = 0`**; front vs back LiDAR markers sit at consistent mounting heights.
+   - **C. Rear elevation (X-Z)**: ground lies flat on **`Z = 0`**; left vs right heights and IMU lateral offset match physical reality.
+   - **D. Wall/Structure ROI Zoom**: centimeter-scale crop of the densest vertical structure (`Z = 0.35–2.6 m`) to catch subtle multi-sensor double walls.
+   - **E. Ground Z Distribution**: per-sensor ground height histogram with `p50 / |p95| / σ` around `Z = 0`.
+   - **F. Cross-Checks / Physical Summary**: GNSS/motion/rectangle angle bars when `≥ 2` checks exist, otherwise physical summary + checklist.
+2. **Same-scale Before / After + Residual CDF (`imu2base_before_after_cdf.png`)** — compare initial/raw frame vs aligned/leveled frame on identical axes with `p50 / p95` CDF curves.
+3. **Precision-first HTML KPIs & Provenance** — Tier 1 HTML reports (`write_lidar2imu_paradigm_outputs`) lead with 4 precision KPIs (**Holdout alignment error**, **Cross-segment repeatability σ**, **Observability / healthy edges**, **Physical prior deviation**) plus a compact footer recording `git_sha`, `git_dirty`, timestamp, and `config_hash`. `review_figures/` is hard-linked single-source (zero duplicate drift) and `debug/debug_index.yaml` indexes Tier 3 artifacts natively. (*Parity note:* `imu2base_calib.py` currently uses `diagnostics/imu2base_review.html`, hard-linked `review_figures/`, `debug/debug_index.yaml`, and `provenance` in `imu2base_report.yaml`; migrating it to top-level `calibration_report.html` is tracked for a follow-up.)
+4. **Dual-LiDAR L2I (`review_figures/`)** — inspect static wall slices (≤ 2–5 cm gap), turn pure-IMU submap sharpness (calibrated tighter than zero-lever and common-mode controls), multi-heading ground-vs-gravity alignment, and holdout 3-curve dynamics.
+5. **Never promote on solver convergence alone** — require visual overlay sharpness + independent holdout + physical sanity checks together.
+
+### P2 roadmap (planned production upgrades)
+
+- **Browser-native Tier 2 3D viewer**: emit lightweight interactive 3D bundles (e.g., Rerun `.rrd`, Foxglove layout, or standalone WebGL HTML) allowing one-click sensor toggling, Z-slicing, and wall-gap measurement without installing CloudCompare.
+- **Cross-vehicle / cross-version regression dashboard**: append one structured Tier 3 summary record (JSON/Parquet) per run to decouple single-vehicle delivery sign-off from longitudinal algorithm benchmarking.
+
 ## 1. Shared review order
 
 When `customer_summary.yaml` is present (`camera`, `lidar2lidar`, and native GRIL), open it (or `summary.md` for `lidar2lidar`) first for the concise verdict, extrinsics, and next action. Other modules may not produce this file; use their module-specific artifacts below.

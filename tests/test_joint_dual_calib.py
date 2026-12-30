@@ -14,12 +14,14 @@ from scipy.spatial.transform import Rotation as Rot
 
 from lidar2imu.algorithms.joint_dual_calib import (
     JointCalibrationConfig,
+    _effective_feature_timing_ms,
     evaluate_common_mode_excitation_gate,
     run_joint_dual_calibration,
 )
 from lidar2imu.evaluation.dual_sensor_diagnostics import (
     evaluate_dual_lidar2imu_diagnostics,
 )
+from lidar2lidar.semantic_registration import LidarFrameData
 
 
 def _write_npy_into_zip(zf: zipfile.ZipFile, name: str, arr: np.ndarray) -> None:
@@ -348,6 +350,484 @@ class JointDualCalibTests(unittest.TestCase):
             self.assertLess(
                 float(np.linalg.norm(T_AB_gt[:3, 3] - T_AB_def[:3, 3])), 0.03
             )
+
+            # Verify shared_dual_tau + external_l2l_yaml Huber soft coupling
+            ext_l2l_p = root / "ext_l2l.yaml"
+            from lidar2lidar.extrinsic_io import (
+                load_extrinsics_file,
+                save_extrinsics_yaml,
+            )
+
+            save_extrinsics_yaml(
+                str(ext_l2l_p),
+                parent_frame="left_front",
+                child_frame="right_back",
+                matrix=T_AB_gt,
+            )
+            report_conv = run_joint_dual_calibration(
+                dataset_a=p["ds_left_front"],
+                run_dir_a=p["run_left_front"],
+                dataset_b=p["ds_right_back"],
+                run_dir_b=p["run_right_back"],
+                output_dir=root / "joint_out_converged",
+                config=JointCalibrationConfig(
+                    imu_height_m=0.40,
+                    shared_dual_tau=True,
+                    external_l2l_yaml=ext_l2l_p,
+                    max_static_windows=2,
+                ),
+            )
+            fin_c = report_conv["final"]
+            self.assertAlmostEqual(
+                float(fin_c["sensor_a_tau_s"]),
+                float(fin_c["sensor_b_tau_s"]),
+                places=9,
+            )
+            T_AB_conv = np.asarray(fin_c["T_A_B"], dtype=np.float64)
+            self.assertLess(
+                float(np.linalg.norm(T_AB_gt[:3, 3] - T_AB_conv[:3, 3])), 0.03
+            )
+            self.assertIsNotNone(fin_c["external_l2l_error"])
+            self.assertIsNotNone(fin_c["z_cm_prior_m"])
+
+            # Critical #2: final exported YAMLs must preserve imu_height_anchored
+            for key in ("imu_a", "imu_b"):
+                _, _, _, _, payload = load_extrinsics_file(
+                    report_conv["extrinsic_files"][key]
+                )
+                meta = payload.get("metadata") or {}
+                self.assertIs(meta.get("imu_height_anchored"), True)
+                self.assertAlmostEqual(float(meta.get("imu_height_m", -1.0)), 0.40)
+
+            # High #4: perturbed external_l2l_yaml must pull T_AB, reversed frame YAML
+            # must invert to match forward YAML, and missing/mismatched YAMLs must fail.
+            T_AB_pert = T_AB_gt.copy()
+            T_AB_pert[:2, 3] += np.array([0.04, -0.03], dtype=np.float64)
+            ext_pert_p = root / "ext_l2l_pert.yaml"
+            save_extrinsics_yaml(
+                str(ext_pert_p),
+                parent_frame="left_front",
+                child_frame="right_back",
+                matrix=T_AB_pert,
+            )
+            ext_rev_p = root / "ext_l2l_rev.yaml"
+            save_extrinsics_yaml(
+                str(ext_rev_p),
+                parent_frame="right_back",
+                child_frame="left_front",
+                matrix=np.linalg.inv(T_AB_pert),
+            )
+            cfg_pert = JointCalibrationConfig(
+                z_cm_prior_m=z_cm_true,
+                external_l2l_yaml=ext_pert_p,
+                external_l2l_rot_sigma_deg=0.1,
+                external_l2l_trans_sigma_m=0.001,
+                max_static_windows=2,
+            )
+            rep_pert_fwd = run_joint_dual_calibration(
+                dataset_a=p["ds_left_front"],
+                run_dir_a=p["run_left_front"],
+                dataset_b=p["ds_right_back"],
+                run_dir_b=p["run_right_back"],
+                output_dir=root / "joint_out_pert_fwd",
+                config=cfg_pert,
+            )
+            rep_pert_rev = run_joint_dual_calibration(
+                dataset_a=p["ds_left_front"],
+                run_dir_a=p["run_left_front"],
+                dataset_b=p["ds_right_back"],
+                run_dir_b=p["run_right_back"],
+                output_dir=root / "joint_out_pert_rev",
+                config=JointCalibrationConfig(
+                    z_cm_prior_m=z_cm_true,
+                    external_l2l_yaml=ext_rev_p,
+                    external_l2l_rot_sigma_deg=0.1,
+                    external_l2l_trans_sigma_m=0.001,
+                    max_static_windows=2,
+                ),
+            )
+            T_AB_pf = np.asarray(rep_pert_fwd["final"]["T_A_B"], dtype=np.float64)
+            T_AB_pr = np.asarray(rep_pert_rev["final"]["T_A_B"], dtype=np.float64)
+            dist_uncoupled = float(np.linalg.norm(T_AB_def[:2, 3] - T_AB_pert[:2, 3]))
+            dist_coupled = float(np.linalg.norm(T_AB_pf[:2, 3] - T_AB_pert[:2, 3]))
+            self.assertLess(dist_coupled, dist_uncoupled - 0.005)
+            self.assertLess(
+                float(np.linalg.norm(T_AB_pf[:3, 3] - T_AB_pr[:3, 3])), 1e-4
+            )
+
+            with self.assertRaises(FileNotFoundError):
+                run_joint_dual_calibration(
+                    dataset_a=p["ds_left_front"],
+                    run_dir_a=p["run_left_front"],
+                    dataset_b=p["ds_right_back"],
+                    run_dir_b=p["run_right_back"],
+                    output_dir=root / "joint_out_missing_ext",
+                    config=JointCalibrationConfig(
+                        z_cm_prior_m=z_cm_true,
+                        external_l2l_yaml=root / "does_not_exist.yaml",
+                        max_static_windows=2,
+                    ),
+                )
+
+            ext_bad_p = root / "ext_l2l_bad.yaml"
+            save_extrinsics_yaml(
+                str(ext_bad_p),
+                parent_frame="foo_frame",
+                child_frame="bar_frame",
+                matrix=T_AB_gt,
+            )
+            with self.assertRaises(ValueError):
+                run_joint_dual_calibration(
+                    dataset_a=p["ds_left_front"],
+                    run_dir_a=p["run_left_front"],
+                    dataset_b=p["ds_right_back"],
+                    run_dir_b=p["run_right_back"],
+                    output_dir=root / "joint_out_bad_ext",
+                    config=JointCalibrationConfig(
+                        z_cm_prior_m=z_cm_true,
+                        external_l2l_yaml=ext_bad_p,
+                        max_static_windows=2,
+                    ),
+                )
+
+            # Medium #7: v3 respects shared_dual_tau and external_l2l_yaml
+            report_v3_conv = run_joint_dual_calibration(
+                dataset_a=p["ds_left_front"],
+                run_dir_a=p["run_left_front"],
+                dataset_b=p["ds_right_back"],
+                run_dir_b=p["run_right_back"],
+                output_dir=root / "joint_out_v3_conv",
+                mode="v3",
+                config=JointCalibrationConfig(
+                    imu_height_m=0.40,
+                    shared_dual_tau=True,
+                    external_l2l_yaml=ext_l2l_p,
+                    max_static_windows=2,
+                    max_turn_windows=3,
+                    min_turn_separation_s=3.5,
+                    turn_point_stride=1,
+                ),
+            )
+            fin_v3 = report_v3_conv["final"]
+            self.assertAlmostEqual(
+                float(fin_v3["sensor_a_tau_s"]),
+                float(fin_v3["sensor_b_tau_s"]),
+                places=9,
+            )
+            self.assertIsNotNone(fin_v3["external_l2l_error"])
+
+            # Critical #1 & Medium #7: CLI single-session --solver-mode preint must run
+            # preint_joint (never silently fall back to gril v2) and populate metrics.
+            from lidar2imu.cli import build_parser
+
+            parser = build_parser()
+            cli_out = root / "cli_preint_single"
+            args = parser.parse_args(
+                [
+                    "calibrate-dual-joint",
+                    "--dataset-a",
+                    str(p["ds_left_front"]),
+                    "--run-dir-a",
+                    str(p["run_left_front"]),
+                    "--dataset-b",
+                    str(p["ds_right_back"]),
+                    "--run-dir-b",
+                    str(p["run_right_back"]),
+                    "--mode",
+                    "v2",
+                    "--solver-mode",
+                    "preint",
+                    "--shared-dual-tau",
+                    "--imu-height-m",
+                    "0.40",
+                    "--external-l2l-yaml",
+                    str(ext_l2l_p),
+                    "--max-static-windows",
+                    "2",
+                    "--output-dir",
+                    str(cli_out),
+                ]
+            )
+            args.handler(args)
+            import yaml as _yaml
+
+            cli_rep = _yaml.safe_load(
+                (cli_out / "joint_calibration_result.yaml").read_text()
+            )
+            self.assertEqual(cli_rep["selected_stage"], "preint_joint")
+            self.assertEqual(
+                cli_rep["final"]["solver"]["solver"], "windowed_se3_preintegration"
+            )
+            self.assertAlmostEqual(
+                float(cli_rep["final"]["sensor_a_tau_s"]),
+                float(cli_rep["final"]["sensor_b_tau_s"]),
+                places=9,
+            )
+            self.assertIsNotNone(cli_rep["final"]["external_l2l_error"])
+            self.assertIsNotNone(cli_rep["final"]["z_cm_prior_m"])
+            for key in ("imu_a", "imu_b"):
+                _, _, _, _, payload = load_extrinsics_file(
+                    cli_rep["extrinsic_files"][key]
+                )
+                meta = payload.get("metadata") or {}
+                self.assertIs(meta.get("imu_height_anchored"), True)
+                self.assertAlmostEqual(float(meta.get("imu_height_m", -1.0)), 0.40)
+
+            bad_args = parser.parse_args(
+                [
+                    "calibrate-dual-joint",
+                    "--dataset-a",
+                    str(p["ds_left_front"]),
+                    "--run-dir-a",
+                    str(p["run_left_front"]),
+                    "--dataset-b",
+                    str(p["ds_right_back"]),
+                    "--run-dir-b",
+                    str(p["run_right_back"]),
+                    "--solver-mode",
+                    "preint",
+                    "--per-segment-time-offset",
+                    "--shared-dual-tau",
+                    "--output-dir",
+                    str(root / "cli_bad_tau"),
+                ]
+            )
+            with self.assertRaises(ValueError):
+                bad_args.handler(bad_args)
+
+            # Verify preint cross-sensor tau lock keeps |tau_A - tau_B| <= 1 ms
+            from lidar2imu.algorithms.preint_calib import (
+                PreintCalibConfig,
+                solve_preint_multi_lidar_joint,
+            )
+
+            with self.assertRaises(ValueError):
+                solve_preint_multi_lidar_joint(
+                    {
+                        "left_front": [p["run_left_front"] / "GRIL_batch_trace_v1.txt"],
+                        "right_back": [p["run_right_back"] / "GRIL_batch_trace_v1.txt"],
+                    },
+                    cfg=PreintCalibConfig(
+                        share_time_offset=False,
+                        share_cross_sensor_tau=True,
+                    ),
+                )
+
+            pre_lock = solve_preint_multi_lidar_joint(
+                {
+                    "left_front": [p["run_left_front"] / "GRIL_batch_trace_v1.txt"],
+                    "right_back": [p["run_right_back"] / "GRIL_batch_trace_v1.txt"],
+                },
+                z_cm_prior_m=z_cm_true,
+                cfg=PreintCalibConfig(
+                    share_time_offset=True,
+                    share_cross_sensor_tau=True,
+                ),
+            )
+            tau_a_p = float(pre_lock["sensors"]["left_front"]["time_offset_s"])
+            tau_b_p = float(pre_lock["sensors"]["right_back"]["time_offset_s"])
+            self.assertAlmostEqual(tau_a_p, tau_b_p, places=9)
+
+            # Per-sensor ground-height Z priors constrain differential z_A - z_B
+            # instead of only mean(z_A, z_B).
+            pre_z = solve_preint_multi_lidar_joint(
+                {
+                    "left_front": [p["run_left_front"] / "GRIL_batch_trace_v1.txt"],
+                    "right_back": [p["run_right_back"] / "GRIL_batch_trace_v1.txt"],
+                },
+                sensor_z_priors_m={
+                    "left_front": float(sim["T_I_A_gt"][2, 3]) + 0.04,
+                    "right_back": float(sim["T_I_B_gt"][2, 3]) - 0.04,
+                },
+                z_cm_prior_sigma_m=0.01,
+                cfg=PreintCalibConfig(
+                    share_time_offset=True,
+                    share_cross_sensor_tau=True,
+                ),
+            )
+            za_p = float(pre_z["sensors"]["left_front"]["translation_LI_m"][2])
+            zb_p = float(pre_z["sensors"]["right_back"]["translation_LI_m"][2])
+            self.assertAlmostEqual(
+                za_p - zb_p,
+                float(sim["T_I_A_gt"][2, 3] - sim["T_I_B_gt"][2, 3]) + 0.08,
+                delta=0.025,
+            )
+
+    def test_effective_feature_timing_relative_to_scan_end(self) -> None:
+        frame = LidarFrameData(
+            points=np.zeros((3, 3), dtype=np.float64),
+            scan_indices=np.zeros(3, dtype=np.int64),
+            point_time_s=np.array([0.040, 0.050, 0.060], dtype=np.float64),
+        )
+        access = type(
+            "Access",
+            (),
+            {
+                "scan_t_s": np.array([10.0], dtype=np.float64),
+                "lidar_measurement_t_s": np.array([10.1], dtype=np.float64),
+            },
+        )()
+        timing = _effective_feature_timing_ms(frame, access)
+        self.assertTrue(timing["available"])
+        self.assertEqual(timing["count"], 3)
+        self.assertAlmostEqual(timing["mean_ms"], -50.0, places=3)
+        self.assertAlmostEqual(timing["median_ms"], -50.0, places=3)
+        self.assertEqual(timing["p05_ms"], -59.0)
+        self.assertEqual(timing["p95_ms"], -41.0)
+        self.assertEqual(timing["end_timestamp_source"], "measurement_timestamps_ns")
+
+        access_fb = type(
+            "Access",
+            (),
+            {
+                "scan_t_s": np.array([10.0], dtype=np.float64),
+                "lidar_measurement_t_s": None,
+            },
+        )()
+        timing_fb = _effective_feature_timing_ms(frame, access_fb)
+        self.assertTrue(timing_fb["available"])
+        self.assertAlmostEqual(timing_fb["mean_ms"], -50.0, places=3)
+        self.assertEqual(
+            timing_fb["end_timestamp_source"], "scan_origin_plus_100ms_fallback"
+        )
+
+        frame_oob = LidarFrameData(
+            points=np.zeros((2, 3), dtype=np.float64),
+            scan_indices=np.array([-1, 5], dtype=np.int64),
+            point_time_s=np.array([0.01, 0.02], dtype=np.float64),
+        )
+        timing_oob = _effective_feature_timing_ms(frame_oob, access)
+        self.assertFalse(timing_oob["available"])
+        self.assertEqual(timing_oob["count"], 0)
+
+        frame_empty = LidarFrameData(
+            points=np.zeros((0, 3), dtype=np.float64),
+            scan_indices=np.zeros(0, dtype=np.int64),
+            point_time_s=np.zeros(0, dtype=np.float64),
+        )
+        timing_empty = _effective_feature_timing_ms(frame_empty, access)
+        self.assertFalse(timing_empty["available"])
+        self.assertEqual(timing_empty["count"], 0)
+
+    def test_preint_respects_gravity_sigma_deg(self) -> None:
+        from lidar2imu.algorithms.preint_calib import (
+            PreintCalibConfig,
+            solve_preint_multi_lidar_joint,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sim = _build_synthetic_joint_capture(root)
+            p = sim["paths"]
+            R_gt = sim["T_I_A_gt"][:3, :3]
+            # Deliberately tilt the target gravity normal by 1.5 deg from GT.
+            u_g_tilted = Rot.from_euler("x", 1.5, degrees=True).as_matrix() @ np.array(
+                [0.0, 0.0, 1.0]
+            )
+            n_a_gt = R_gt.T @ np.array([0.0, 0.0, 1.0])
+            gw = [{"u_g_imu": u_g_tilted, "n_a_lidar": n_a_gt}]
+            ang_errs = {}
+            for tag, sig in (("loose", 5.0), ("tight", 0.2)):
+                sol = solve_preint_multi_lidar_joint(
+                    {"left_front": [p["run_left_front"] / "GRIL_batch_trace_v1.txt"]},
+                    gravity_windows=gw,
+                    cfg=PreintCalibConfig(
+                        share_time_offset=True,
+                        gravity_sigma_deg=sig,
+                    ),
+                )
+                R_est = np.asarray(
+                    sol["sensors"]["left_front"]["rotation_LI_matrix"], dtype=np.float64
+                )
+                n_est = R_est @ n_a_gt
+                ang_errs[tag] = float(
+                    np.degrees(np.arccos(np.clip(np.dot(n_est, u_g_tilted), -1.0, 1.0)))
+                )
+            self.assertLess(ang_errs["tight"], ang_errs["loose"])
+
+    def test_gravity_window_rejects_dynamic_acceleration_contamination(self) -> None:
+        from lidar2imu.algorithms.joint_dual_calib import (
+            parse_batch_trace_arrays,
+            parse_detailed_gril_result,
+            screen_joint_calibration_windows,
+        )
+        from lidar2imu.evaluation.dual_sensor_diagnostics import FastCanonicalScanAccess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sim = _build_synthetic_joint_capture(root)
+            p = sim["paths"]
+            acc_a = FastCanonicalScanAccess(p["ds_left_front"])
+            acc_b = FastCanonicalScanAccess(p["ds_right_back"])
+            ra = parse_detailed_gril_result(
+                p["run_left_front"] / "GRIL_Calib_result.txt"
+            )
+            rb = parse_detailed_gril_result(
+                p["run_right_back"] / "GRIL_Calib_result.txt"
+            )
+            ba = parse_batch_trace_arrays(
+                p["run_left_front"] / "GRIL_batch_trace_v1.txt"
+            )
+            bb = parse_batch_trace_arrays(
+                p["run_right_back"] / "GRIL_batch_trace_v1.txt"
+            )
+            # Inject high-variance lateral acceleration contamination into moving span
+            # while leaving the initial static interval clean.
+            t0 = acc_a.imu_t_s[0]
+            contam = (acc_a.imu_t_s >= t0 + 8.0) & (acc_a.imu_t_s <= t0 + 25.0)
+            acc_a.imu_a = acc_a.imu_a.copy()
+            acc_a.imu_a[contam, 1] += 0.35 + 0.25 * np.sin(
+                10.0 * (acc_a.imu_t_s[contam] - t0)
+            )
+            scr = screen_joint_calibration_windows(
+                acc_a,
+                acc_b,
+                ra,
+                rb,
+                ba,
+                bb,
+                JointCalibrationConfig(),
+                include_turn_windows=False,
+            )
+            self.assertGreaterEqual(len(scr["gravity_windows"]), 1)
+            for gw in scr["gravity_windows"]:
+                self.assertLess(abs(float(gw["u_g_imu"][1])), 0.015)
+
+    def test_semantic_weak_support_recognizes_well_conditioned_intensity_edges(
+        self,
+    ) -> None:
+        from lidar2imu.algorithms.joint_dual_calib import (
+            _is_semantic_l2l_weak_support,
+        )
+
+        # Well-conditioned edge backed by retro-reflective markings + facades/poles
+        # must NOT be downweighted 50x merely because facade < 20 and pole < 12.
+        self.assertFalse(
+            _is_semantic_l2l_weak_support(
+                {"facade": 6, "pole": 0, "intensity": 46}, condition_number_6d=3303.0
+            )
+        )
+        self.assertFalse(
+            _is_semantic_l2l_weak_support(
+                {"facade": 2, "pole": 3, "intensity": 30}, condition_number_6d=1539.0
+            )
+        )
+        # Poorly conditioned or sparse edges must still be downweighted.
+        self.assertTrue(
+            _is_semantic_l2l_weak_support(
+                {"facade": 6, "pole": 0, "intensity": 46}, condition_number_6d=15000.0
+            )
+        )
+        self.assertTrue(
+            _is_semantic_l2l_weak_support(
+                {"facade": 5, "pole": 0, "intensity": 18}, condition_number_6d=2424.0
+            )
+        )
+        self.assertTrue(
+            _is_semantic_l2l_weak_support(
+                {"facade": 1, "pole": 4, "intensity": 0}, condition_number_6d=4530.0
+            )
+        )
 
     def test_common_mode_excitation_gate_flags_one_sided_turns(self) -> None:
         t = np.arange(0.0, 40.0, 0.01, dtype=np.float64)

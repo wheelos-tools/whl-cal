@@ -38,6 +38,7 @@ class PreintCalibConfig:
     stride_s: float = 0.5
     gyro_stride_s: float = 0.12
     share_time_offset: bool = False
+    share_cross_sensor_tau: bool = False
     max_time_offset_s: float = 0.20
     max_acc_bias_m_s2: float = 0.15
     max_gyro_bias_rad_s: float = 0.05
@@ -47,6 +48,7 @@ class PreintCalibConfig:
     gyro_bias_prior_sigma_rad_s: float = 0.0
     gravity_norm_ref: float = 9.80665
     gravity_norm_sigma: float = 0.015
+    gravity_sigma_deg: float = 1.2
     gravity_chunk_s: float = 35.0
     gravity_continuity_sigma_m_s2: float = 0.12
     max_nfev: int = 150
@@ -248,6 +250,7 @@ def _solve_prepared_preint(
     gravity_windows: list[dict[str, Any]] | None = None,
     z_cm_prior_m: float | None = None,
     z_cm_prior_sigma_m: float = 0.04,
+    sensor_z_priors_m: dict[str, float] | None = None,
     cfg: PreintCalibConfig = PreintCalibConfig(),
     use_chunks: bool = True,
     compute_obs: bool = True,
@@ -280,15 +283,22 @@ def _solve_prepared_preint(
     )
     w_grav = (
         math.sqrt(max(1.0, total_gyro_obs / (12.0 * max(1, len(grav_wins)))))
-        / math.radians(1.2)
+        / math.radians(max(0.05, cfg.gravity_sigma_deg))
         if grav_wins
         else 0.0
     )
 
+    if cfg.share_cross_sensor_tau and not cfg.share_time_offset:
+        raise ValueError(
+            "PreintCalibConfig.share_cross_sensor_tau=True requires "
+            "share_time_offset=True"
+        )
+    share_all_tau = bool(cfg.share_cross_sensor_tau and cfg.share_time_offset)
     n_tau_per_sensor = 1 if cfg.share_time_offset else n_segs
+    n_tau_total = 1 if share_all_tau else n_sensors * n_tau_per_sensor
     ext_dim = 6 * n_sensors
     tau_start = ext_dim
-    seg_bias_start = tau_start + n_sensors * n_tau_per_sensor
+    seg_bias_start = tau_start + n_tau_total
     gw_start = seg_bias_start + 6 * n_segs
 
     gw_offsets: dict[tuple[int, int], tuple[int, int]] = {}
@@ -329,7 +339,9 @@ def _solve_prepared_preint(
                 s = segs_by_sensor[s_name][seg_idx]
                 R_li = R_list[k]
                 p_il = p_il_list[k]
-                if cfg.share_time_offset:
+                if share_all_tau:
+                    tau = float(x[tau_start])
+                elif cfg.share_time_offset:
                     tau = float(x[tau_start + k])
                 else:
                     tau = float(x[tau_start + k * n_segs + seg_idx])
@@ -456,7 +468,15 @@ def _solve_prepared_preint(
                         w_grav * (P_tan @ (R_list[1] @ np.asarray(gw["n_b_lidar"])))
                     )
 
-        if z_cm_prior_m is not None:
+        if sensor_z_priors_m:
+            sig_z = max(1e-4, z_cm_prior_sigma_m)
+            for s_name, z_val in sensor_z_priors_m.items():
+                if s_name in sensor_index:
+                    k_z = sensor_index[s_name]
+                    res_prior.append(
+                        np.array([(float(t_li_list[k_z][2]) - float(z_val)) / sig_z])
+                    )
+        elif z_cm_prior_m is not None:
             z_mean = float(np.mean([t_li[2] for t_li in t_li_list]))
             res_prior.append(
                 np.array(
@@ -483,23 +503,35 @@ def _solve_prepared_preint(
         x0[6 * k + 3 : 6 * k + 6] = p_il0_by_sensor[s_name]
         lb.extend([-2.5] * 3 + [-15.0] * 3)
         ub.extend([+2.5] * 3 + [+15.0] * 3)
-    for k, s_name in enumerate(sensor_names):
-        taus = tau0_by_sensor[s_name]
-        if cfg.share_time_offset:
-            x0[tau_start + k] = float(
-                np.clip(np.median(taus), -cfg.max_time_offset_s, cfg.max_time_offset_s)
-            )
-            lb.append(-cfg.max_time_offset_s)
-            ub.append(+cfg.max_time_offset_s)
-        else:
-            for seg_idx in range(n_segs):
-                x0[tau_start + k * n_segs + seg_idx] = float(
+    if share_all_tau:
+        all_taus = [v for sn in sensor_names for v in tau0_by_sensor[sn]]
+        x0[tau_start] = float(
+            np.clip(np.median(all_taus), -cfg.max_time_offset_s, cfg.max_time_offset_s)
+        )
+        lb.append(-cfg.max_time_offset_s)
+        ub.append(+cfg.max_time_offset_s)
+    else:
+        for k, s_name in enumerate(sensor_names):
+            taus = tau0_by_sensor[s_name]
+            if cfg.share_time_offset:
+                x0[tau_start + k] = float(
                     np.clip(
-                        taus[seg_idx], -cfg.max_time_offset_s, cfg.max_time_offset_s
+                        np.median(taus), -cfg.max_time_offset_s, cfg.max_time_offset_s
                     )
                 )
                 lb.append(-cfg.max_time_offset_s)
                 ub.append(+cfg.max_time_offset_s)
+            else:
+                for seg_idx in range(n_segs):
+                    x0[tau_start + k * n_segs + seg_idx] = float(
+                        np.clip(
+                            taus[seg_idx],
+                            -cfg.max_time_offset_s,
+                            cfg.max_time_offset_s,
+                        )
+                    )
+                    lb.append(-cfg.max_time_offset_s)
+                    ub.append(+cfg.max_time_offset_s)
     for seg_idx in range(n_segs):
         lb.extend([-cfg.max_gyro_bias_rad_s] * 3 + [-cfg.max_acc_bias_m_s2] * 3)
         ub.extend([+cfg.max_gyro_bias_rad_s] * 3 + [+cfg.max_acc_bias_m_s2] * 3)
@@ -525,9 +557,13 @@ def _solve_prepared_preint(
             rk_sl = slice(6 * k, 6 * k + 3)
             pk_sl = slice(6 * k + 3, 6 * k + 6)
             tau_col = (
-                tau_start + k
-                if cfg.share_time_offset
-                else tau_start + k * n_segs + seg_idx
+                tau_start
+                if share_all_tau
+                else (
+                    tau_start + k
+                    if cfg.share_time_offset
+                    else tau_start + k * n_segs + seg_idx
+                )
             )
             g_off, nc = gw_offsets[(seg_idx, k)]
             ng = 3 * len(s["gyro_idx"])
@@ -599,7 +635,13 @@ def _solve_prepared_preint(
             S_jac[row : row + 3, b_off : b_off + 3] = 1
             row += 3
 
-    if z_cm_prior_m is not None:
+    if sensor_z_priors_m:
+        for s_name in sensor_z_priors_m:
+            if s_name in sensor_index:
+                k_z = sensor_index[s_name]
+                S_jac[row, 6 * k_z : 6 * k_z + 6] = 1
+                row += 1
+    elif z_cm_prior_m is not None:
         S_jac[row, 0:ext_dim] = 1
         row += 1
     assert row == n_res
@@ -618,7 +660,7 @@ def _solve_prepared_preint(
     x_scale[gw_start:total_dim] = 0.2
 
     abs_step = np.full(total_dim, 1e-6, dtype=np.float64)
-    abs_step[tau_start : tau_start + n_sensors * n_tau_per_sensor] = 1e-5
+    abs_step[tau_start : tau_start + n_tau_total] = 1e-5
 
     last_x: list[np.ndarray | None] = [None]
     last_f: list[np.ndarray | None] = [None]
@@ -779,6 +821,7 @@ def solve_preint_multi_lidar_joint(
     gravity_windows: list[dict[str, Any]] | None = None,
     z_cm_prior_m: float | None = None,
     z_cm_prior_sigma_m: float = 0.04,
+    sensor_z_priors_m: dict[str, float] | None = None,
     rotation_seeds: dict[str, np.ndarray] | None = None,
     translation_seeds: dict[str, np.ndarray] | None = None,
     cfg: PreintCalibConfig = PreintCalibConfig(),
@@ -833,6 +876,7 @@ def solve_preint_multi_lidar_joint(
         gravity_windows=gravity_windows,
         z_cm_prior_m=z_cm_prior_m,
         z_cm_prior_sigma_m=z_cm_prior_sigma_m,
+        sensor_z_priors_m=sensor_z_priors_m,
         cfg=cfg,
         use_chunks=True,
         compute_obs=True,

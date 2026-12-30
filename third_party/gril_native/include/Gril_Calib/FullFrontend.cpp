@@ -328,7 +328,7 @@ public:
       float delta_time =
           static_cast<float>(sample.timestamp_s - estimate_timestamp_s);
       if (preserve_sample_dt_)
-        delta_time = std::clamp(delta_time, 0.0F, 0.1F);
+        delta_time = std::max(0.0F, std::min(delta_time, 0.1F));
 
       FusionVector gyroscope;
       gyroscope.axis.x =

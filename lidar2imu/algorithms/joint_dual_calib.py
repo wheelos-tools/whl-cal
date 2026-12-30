@@ -71,7 +71,11 @@ from lidar2imu.segmentation import (
     prepare_dual_segmented_inputs,
     prepare_multi_segmented_inputs,
 )
-from lidar2lidar.extrinsic_io import extrinsics_filename, save_extrinsics_yaml
+from lidar2lidar.extrinsic_io import (
+    extrinsics_filename,
+    load_extrinsics_file,
+    save_extrinsics_yaml,
+)
 from lidar2lidar.lie import information_left_to_right, se3_log6, so3_right_jacobian
 from lidar2lidar.semantic_registration import (
     LidarFrameData,
@@ -99,6 +103,12 @@ class JointCalibrationConfig:
     turn_point_stride: int = 2
     z_cm_prior_m: float | None = None
     z_cm_prior_sigma_m: float = 0.04
+    imu_height_m: float | None = None
+    shared_dual_tau: bool = False
+    dual_tau_diff_sigma_s: float = 0.0002
+    external_l2l_yaml: Path | None = None
+    external_l2l_rot_sigma_deg: float = 0.25
+    external_l2l_trans_sigma_m: float = 0.03
     l2i_xy_prior_sigma_m: float = 0.45
     l2i_rot_prior_sigma_deg: float = 0.75
     l2i_yaw_prior_sigma_deg: float = 1.05
@@ -266,6 +276,7 @@ def _stack_static_frame_with_consistency(
     ring_list: list[np.ndarray] = []
     scan_indices: list[np.ndarray] = []
     point_indices: list[np.ndarray] = []
+    point_time_list: list[np.ndarray] = []
     early_pts: list[np.ndarray] = []
     late_pts: list[np.ndarray] = []
     has_int = True
@@ -275,7 +286,7 @@ def _stack_static_frame_with_consistency(
         max(0, center_idx - half_scans),
         min(len(access.scan_t_s), center_idx + half_scans + 1),
     ):
-        xyz, _, inten, rng = access.read_scan_with_attributes(idx)
+        xyz, pt_t, inten, rng = access.read_scan_with_attributes(idx)
         if len(xyz) == 0:
             continue
         r_xy = np.linalg.norm(xyz[:, :2], axis=1)
@@ -286,6 +297,7 @@ def _stack_static_frame_with_consistency(
         xyz_list.append(pts_k)
         scan_indices.append(np.full(len(pts_k), idx, dtype=np.int64))
         point_indices.append(np.flatnonzero(keep))
+        point_time_list.append(pt_t[keep])
         if idx < center_idx:
             early_pts.append(pts_k)
         elif idx > center_idx:
@@ -318,6 +330,7 @@ def _stack_static_frame_with_consistency(
             ring=np.concatenate(ring_list) if has_ring and ring_list else None,
             scan_indices=np.concatenate(scan_indices),
             point_indices=np.concatenate(point_indices),
+            point_time_s=np.concatenate(point_time_list),
         ),
         consistency,
     )
@@ -357,6 +370,7 @@ def _stack_motion_compensated_frame_with_consistency(
     ring_list: list[np.ndarray] = []
     scan_indices: list[np.ndarray] = []
     point_indices: list[np.ndarray] = []
+    point_time_list: list[np.ndarray] = []
     early_pts: list[np.ndarray] = []
     late_pts: list[np.ndarray] = []
     has_int = True
@@ -366,7 +380,7 @@ def _stack_motion_compensated_frame_with_consistency(
         max(0, center_idx - half_scans),
         min(len(access.scan_t_s), center_idx + half_scans + 1),
     ):
-        xyz, _, inten, rng = access.read_scan_with_attributes(idx)
+        xyz, pt_t, inten, rng = access.read_scan_with_attributes(idx)
         if len(xyz) == 0:
             continue
         r_xy = np.linalg.norm(xyz[:, :2], axis=1)
@@ -380,6 +394,7 @@ def _stack_motion_compensated_frame_with_consistency(
         xyz_list.append(pts_k)
         scan_indices.append(np.full(len(pts_k), idx, dtype=np.int64))
         point_indices.append(np.flatnonzero(keep))
+        point_time_list.append(pt_t[keep])
         if idx < center_idx:
             early_pts.append(pts_k)
         elif idx > center_idx:
@@ -412,6 +427,7 @@ def _stack_motion_compensated_frame_with_consistency(
             ring=np.concatenate(ring_list) if has_ring and ring_list else None,
             scan_indices=np.concatenate(scan_indices),
             point_indices=np.concatenate(point_indices),
+            point_time_s=np.concatenate(point_time_list),
         ),
         consistency,
     )
@@ -424,6 +440,64 @@ def _stack_static_frame(
 ) -> LidarFrameData:
     frame, _ = _stack_static_frame_with_consistency(access, center_idx, half_scans)
     return frame
+
+
+def _effective_feature_timing_ms(
+    frame: LidarFrameData,
+    access: FastCanonicalScanAccess,
+) -> dict[str, Any]:
+    """Audit effective point timestamps relative to LiDAR scan_end."""
+    if (
+        frame.scan_indices is None
+        or frame.point_time_s is None
+        or len(frame.scan_indices) == 0
+    ):
+        return {
+            "available": False,
+            "count": 0,
+            "mean_ms": None,
+            "median_ms": None,
+            "p05_ms": None,
+            "p95_ms": None,
+            "end_timestamp_source": "unavailable",
+        }
+
+    values: list[float] = []
+    end_source = "scan_origin_plus_100ms_fallback"
+    lidar_measurement = getattr(access, "lidar_measurement_t_s", None)
+    for idx_i, pt_dt in zip(frame.scan_indices, frame.point_time_s):
+        idx = int(idx_i)
+        if idx < 0 or idx >= len(access.scan_t_s):
+            continue
+        origin_s = float(access.scan_t_s[idx])
+        point_s = origin_s + float(pt_dt)
+        if lidar_measurement is not None and 0 <= idx < len(lidar_measurement):
+            end_s = float(lidar_measurement[idx])
+            end_source = "measurement_timestamps_ns"
+        else:
+            end_s = origin_s + 0.100
+        values.append((point_s - end_s) * 1e3)
+
+    if not values:
+        return {
+            "available": False,
+            "count": 0,
+            "mean_ms": None,
+            "median_ms": None,
+            "p05_ms": None,
+            "p95_ms": None,
+            "end_timestamp_source": end_source,
+        }
+    arr = np.asarray(values, dtype=np.float64)
+    return {
+        "available": True,
+        "count": int(len(arr)),
+        "mean_ms": round(float(np.mean(arr)), 3),
+        "median_ms": round(float(np.median(arr)), 3),
+        "p05_ms": round(float(np.percentile(arr, 5)), 3),
+        "p95_ms": round(float(np.percentile(arr, 95)), 3),
+        "end_timestamp_source": end_source,
+    }
 
 
 def _build_preintegrated_imu_table(
@@ -663,6 +737,8 @@ def screen_joint_calibration_windows(
             retain_rejection("insufficient_shared_vertical_cells", frame_a, frame_b)
             continue
 
+        timing_a = _effective_feature_timing_ms(frame_a, access_a)
+        timing_b = _effective_feature_timing_ms(frame_b, access_b)
         static_windows.append(
             {
                 "window_id": f"static_{len(static_windows) + 1}",
@@ -672,6 +748,8 @@ def screen_joint_calibration_windows(
                 "sync_dt_ms": sync_dt_ms,
                 "shared_vertical_cells_0p5m": int(shared_cells),
                 "temporal_static_consistency": float(temporal_consistency),
+                "effective_feature_timing_sensor_a": timing_a,
+                "effective_feature_timing_sensor_b": timing_b,
                 "frame_a": frame_a,
                 "frame_b": frame_b,
             }
@@ -684,6 +762,8 @@ def screen_joint_calibration_windows(
                 "sync_dt_ms": sync_dt_ms,
                 "shared_cells": int(shared_cells),
                 "temporal_static_consistency": float(temporal_consistency),
+                "effective_feature_timing_sensor_a": timing_a,
+                "effective_feature_timing_sensor_b": timing_b,
             }
         )
         if len(static_windows) >= cfg.max_static_windows:
@@ -767,6 +847,8 @@ def screen_joint_calibration_windows(
                 )
                 continue
             existing_t.append(t_cand)
+            timing_a = _effective_feature_timing_ms(frame_a, access_a)
+            timing_b = _effective_feature_timing_ms(frame_b, access_b)
             static_windows.append(
                 {
                     "window_id": f"low_speed_{len(static_windows) + 1}",
@@ -776,6 +858,8 @@ def screen_joint_calibration_windows(
                     "sync_dt_ms": sync_dt_ms,
                     "shared_vertical_cells_0p5m": int(shared_cells),
                     "temporal_static_consistency": float(temporal_consistency),
+                    "effective_feature_timing_sensor_a": timing_a,
+                    "effective_feature_timing_sensor_b": timing_b,
                     "frame_a": frame_a,
                     "frame_b": frame_b,
                 }
@@ -789,6 +873,8 @@ def screen_joint_calibration_windows(
                     "sync_dt_ms": sync_dt_ms,
                     "shared_cells": int(shared_cells),
                     "temporal_static_consistency": float(temporal_consistency),
+                    "effective_feature_timing_sensor_a": timing_a,
+                    "effective_feature_timing_sensor_b": timing_b,
                 }
             )
 
@@ -801,13 +887,14 @@ def screen_joint_calibration_windows(
         np.asarray(result_a["gyro_bias_rad_s"], dtype=np.float64)
         + np.asarray(result_b["gyro_bias_rad_s"], dtype=np.float64)
     )
-    grav_cands: list[tuple[float, float, np.ndarray]] = []
+    grav_cands: list[tuple[float, float, np.ndarray, bool]] = []
     if len(lid_t) > 0 and (lid_t[0] - t0_ref) > 4.0:
         grav_cands.append(
             (
                 t0_ref + 0.5 * float(lid_t[0] - t0_ref),
                 0.0,
                 np.zeros(3, dtype=np.float64),
+                True,
             )
         )
     if len(lid_t) > 30:
@@ -827,26 +914,57 @@ def screen_joint_calibration_windows(
                 (yaws >= bin_deg)
                 & (yaws < bin_deg + 30)
                 & (omega_norm < 0.04)
-                & (acc_norm < 0.25)
+                & (acc_norm < 0.12)
             )
             if len(in_bin) == 0:
                 continue
             best_i = int(in_bin[np.argmin(omega_norm[in_bin] + 0.5 * acc_norm[in_bin])])
             a_local = batch_a["lid_R"][best_i].T @ a_world[best_i]
             grav_cands.append(
-                (float(lid_t[best_i]), float(yaws[best_i]), R_LI_a @ a_local)
+                (float(lid_t[best_i]), float(yaws[best_i]), R_LI_a @ a_local, False)
             )
     if not grav_cands:
-        grav_cands.append((t0_ref, 0.0, np.zeros(3, dtype=np.float64)))
+        grav_cands.append((t0_ref, 0.0, np.zeros(3, dtype=np.float64), True))
 
-    gravity_windows: list[dict[str, Any]] = []
-    for t_win, yaw_deg, a_kin_imu in grav_cands:
+    cand_entries: list[
+        tuple[float, float, np.ndarray, bool, int, int, np.ndarray, float]
+    ] = []
+    for t_win, yaw_deg, a_kin_imu, is_static_cand in grav_cands:
         ia = int(np.argmin(np.abs((access_a.scan_t_s + tau_a) - t_win)))
         ib = int(np.argmin(np.abs((access_b.scan_t_s + tau_b) - t_win)))
         imu_mask = np.abs(access_a.imu_t_s - t_win) <= 0.45
         if int(imu_mask.sum()) < 5:
             continue
-        f_mean = access_a.imu_a[imu_mask].mean(axis=0) - ba
+        acc_win = access_a.imu_a[imu_mask]
+        xy_std = float(np.linalg.norm(np.std(acc_win[:, :2], axis=0)))
+        cand_entries.append(
+            (t_win, yaw_deg, a_kin_imu, is_static_cand, ia, ib, acc_win, xy_std)
+        )
+
+    static_stds = [e[7] for e in cand_entries if e[3]]
+    ref_xy_std = (
+        min(static_stds)
+        if static_stds
+        else (min(e[7] for e in cand_entries) if cand_entries else 0.0)
+    )
+    max_xy_std = max(0.12, ref_xy_std * 1.5)
+
+    gravity_windows: list[dict[str, Any]] = []
+    for (
+        t_win,
+        yaw_deg,
+        a_kin_imu,
+        is_static_cand,
+        ia,
+        ib,
+        acc_win,
+        xy_std,
+    ) in cand_entries:
+        if not is_static_cand and xy_std > max_xy_std:
+            # Reject moving windows contaminated by dynamic lateral/longitudinal accel
+            # while keeping genuine static/constant-speed heading windows for slopes.
+            continue
+        f_mean = acc_win.mean(axis=0) - ba
         g_up = f_mean - a_kin_imu
         g_norm = float(np.linalg.norm(g_up))
         if g_norm < 7.0 or g_norm > 12.0:
@@ -864,11 +982,18 @@ def screen_joint_calibration_windows(
         z_hint = float(
             np.percentile(np.concatenate([pts_a_i[:, 2], pts_b_i[:, 2]]), 12)
         )
-        n_a_i, _, _ = _fit_ground_plane_ransac(pts_a_i, z_hint=z_hint)
-        n_b_i, _, _ = _fit_ground_plane_ransac(pts_b_i, z_hint=z_hint)
+        n_a_i, d_a_i, _ = _fit_ground_plane_ransac(pts_a_i, z_hint=z_hint)
+        n_b_i, d_b_i, _ = _fit_ground_plane_ransac(pts_b_i, z_hint=z_hint)
+        if float(n_a_i[2]) < 0.7 or float(n_b_i[2]) < 0.7:
+            continue
         # Express normals in each sensor's native frame
         n_a_local = R_LI_a.T @ n_a_i
         n_b_local = R_LI_b.T @ n_b_i
+        # Ground plane height below each LiDAR origin projected along IMU/gravity Z
+        d_a_l = float(d_a_i + n_a_i @ T_LI_a)
+        d_b_l = float(d_b_i + n_b_i @ T_LI_b)
+        h_a_l = d_a_l / float(n_a_i[2])
+        h_b_l = d_b_l / float(n_b_i[2])
         gravity_windows.append(
             {
                 "rel_time_s": float(t_win - t0_ref),
@@ -876,6 +1001,9 @@ def screen_joint_calibration_windows(
                 "u_g_imu": u_g,
                 "n_a_lidar": n_a_local / max(1e-9, float(np.linalg.norm(n_a_local))),
                 "n_b_lidar": n_b_local / max(1e-9, float(np.linalg.norm(n_b_local))),
+                "h_a_lidar_ground_m": h_a_l,
+                "h_b_lidar_ground_m": h_b_l,
+                "h_lidar_ground_m": 0.5 * (h_a_l + h_b_l),
             }
         )
 
@@ -1048,6 +1176,24 @@ def screen_joint_calibration_windows(
         "ba_mean": ba,
         "static_windows": static_windows,
         "static_screening_log": static_screening_log,
+        "effective_feature_timing_sensor_a": [
+            {
+                "window_id": w["window_id"],
+                "rel_time_s": w["rel_time_s"],
+                **w["effective_feature_timing_sensor_a"],
+            }
+            for w in static_windows
+            if "effective_feature_timing_sensor_a" in w
+        ],
+        "effective_feature_timing_sensor_b": [
+            {
+                "window_id": w["window_id"],
+                "rel_time_s": w["rel_time_s"],
+                **w["effective_feature_timing_sensor_b"],
+            }
+            for w in static_windows
+            if "effective_feature_timing_sensor_b" in w
+        ],
         "gravity_windows": gravity_windows,
         "turn_windows": turn_windows,
         "turn_screening_log": turn_screening_log,
@@ -1282,6 +1428,25 @@ def _evaluate_l2l_edges_gicp(
     )
 
 
+def _is_semantic_l2l_weak_support(
+    matches: dict[str, Any],
+    condition_number_6d: float,
+) -> bool:
+    """Flag under-supported semantic L2L edges while keeping well-conditioned
+    intensity-backed edges (e.g., sparse vertical poles after fine gating)."""
+    n_fac = int(matches.get("facade", 0))
+    n_pole = int(matches.get("pole", 0))
+    n_int = int(matches.get("intensity", 0))
+    if (n_fac + n_pole + n_int) < 35:
+        return True
+    has_struct_support = (n_fac >= 20 or n_pole >= 12) or (
+        n_int >= 20
+        and math.isfinite(condition_number_6d)
+        and condition_number_6d <= 5000.0
+    )
+    return not has_struct_support
+
+
 def _evaluate_l2l_edges_semantic(
     screened: dict[str, Any],
     T_AB_seed: np.ndarray,
@@ -1365,9 +1530,8 @@ def _evaluate_l2l_edges_semantic(
             math.hypot(float(T_rel_err[2, 1]), float(T_rel_err[2, 0]))
         )
         matches = res["channel_matches"]
-        weak_support = (
-            matches["facade"] + matches["pole"] + matches["intensity"]
-        ) < 35 or (matches["facade"] < 20 and matches["pole"] < 12)
+        cond_6d = float(res["localizability"]["condition_number_6d"])
+        weak_support = _is_semantic_l2l_weak_support(matches, cond_6d)
         info_scale = 0.02 if (tilt_err_deg > 3.0 or weak_support) else 1.0
         quality_score = (
             (1.0 if info_scale >= 1.0 else 0.05)
@@ -1413,6 +1577,29 @@ def _evaluate_l2l_edges_semantic(
     )
 
 
+def _load_aligned_external_l2l(
+    path: Path,
+    frame_a: str | None = None,
+    frame_b: str | None = None,
+) -> np.ndarray:
+    """Load external L2L T_{A<-B}, inverting if reversed and failing on mismatch."""
+    ext_path = Path(path)
+    if not ext_path.is_file():
+        raise FileNotFoundError(f"External L2L YAML not found: {ext_path}")
+    mat, pf, cf, _, _ = load_extrinsics_file(str(ext_path))
+    mat = np.asarray(mat, dtype=np.float64)
+    if frame_a is None or frame_b is None:
+        return mat
+    if pf == frame_a and cf == frame_b:
+        return mat
+    if pf == frame_b and cf == frame_a:
+        return np.linalg.inv(mat)
+    raise ValueError(
+        f"External L2L frames ({pf!r} -> {cf!r}) do not match expected "
+        f"({frame_a!r} -> {frame_b!r}) or reversed ({frame_b!r} -> {frame_a!r})"
+    )
+
+
 def _solve_anisotropic_factor_graph(
     *,
     screened: dict[str, Any],
@@ -1424,22 +1611,40 @@ def _solve_anisotropic_factor_graph(
     cfg: JointCalibrationConfig,
     T_I_A_init: np.ndarray | None = None,
     T_I_B_init: np.ndarray | None = None,
+    frame_a: str | None = None,
+    frame_b: str | None = None,
 ) -> dict[str, Any]:
     T_IA0 = screened["T_I_A_init"] if T_I_A_init is None else T_I_A_init
     T_IB0 = screened["T_I_B_init"] if T_I_B_init is None else T_I_B_init
     T_IA_l2i = screened["T_I_A_init"]
     T_IB_l2i = screened["T_I_B_init"]
 
-    z_cm_prior = (
-        float(cfg.z_cm_prior_m)
-        if cfg.z_cm_prior_m is not None
-        else 0.5 * float(T_IA_l2i[2, 3] + T_IB_l2i[2, 3])
-    )
+    if cfg.z_cm_prior_m is not None:
+        z_cm_prior = float(cfg.z_cm_prior_m)
+    elif cfg.imu_height_m is not None:
+        g_heights = [
+            float(gw["h_lidar_ground_m"])
+            for gw in screened.get("gravity_windows", [])
+            if gw.get("h_lidar_ground_m") is not None
+        ]
+        if g_heights:
+            z_cm_prior = float(np.median(g_heights)) - float(cfg.imu_height_m)
+        else:
+            z_cm_prior = 0.5 * float(T_IA_l2i[2, 3] + T_IB_l2i[2, 3])
+    else:
+        z_cm_prior = 0.5 * float(T_IA_l2i[2, 3] + T_IB_l2i[2, 3])
     W_rot_a = _safe_cholesky_whitener(H_rot_a)
     W_trans_a = _safe_cholesky_whitener(H_trans_a)
     W_rot_b = _safe_cholesky_whitener(H_rot_b)
     W_trans_b = _safe_cholesky_whitener(H_trans_b)
     l2l_whiteners = [_safe_cholesky_whitener(e["info_matrix_6d"]) for e in l2l_edges]
+    ext_l2l_T: np.ndarray | None = None
+    ext_l2l_w: np.ndarray | None = None
+    if cfg.external_l2l_yaml is not None:
+        ext_l2l_T = _load_aligned_external_l2l(cfg.external_l2l_yaml, frame_a, frame_b)
+        w_er = 1.0 / math.radians(max(1e-3, cfg.external_l2l_rot_sigma_deg))
+        w_et = 1.0 / max(1e-4, cfg.external_l2l_trans_sigma_m)
+        ext_l2l_w = np.array([w_er, w_er, w_er, w_et, w_et, w_et], dtype=np.float64)
     w_grav = 1.0 / math.radians(cfg.gravity_sigma_deg)
     w_z_prior = 1.0 / max(1e-3, cfg.z_cm_prior_sigma_m)
 
@@ -1469,6 +1674,9 @@ def _solve_anisotropic_factor_graph(
         for edge, W_edge in zip(l2l_edges, l2l_whiteners):
             T_err = np.linalg.inv(edge["transformation"]) @ T_AB_pred
             chunks.append(W_edge @ _se3_log6(T_err))
+        if ext_l2l_T is not None and ext_l2l_w is not None:
+            T_ext_err = np.linalg.inv(ext_l2l_T) @ T_AB_pred
+            chunks.append(ext_l2l_w * _se3_log6(T_ext_err))
 
         # 3. Multi-heading gravity-ground alignment factors
         for gw in screened["gravity_windows"]:
@@ -1512,13 +1720,34 @@ def _solve_anisotropic_factor_graph(
     eig_cm = np.linalg.eigvalsh(0.5 * (H_cm + H_cm.T))
     eig_diff = np.linalg.eigvalsh(0.5 * (H_diff + H_diff.T))
 
+    tau_a_out = float(screened["tau_a_init"])
+    tau_b_out = float(screened["tau_b_init"])
+    if cfg.shared_dual_tau:
+        tau_mid = 0.5 * (tau_a_out + tau_b_out)
+        tau_a_out = tau_mid
+        tau_b_out = tau_mid
+
+    ext_l2l_err: dict[str, float] | None = None
+    T_AB_opt = np.linalg.inv(T_IA_opt) @ T_IB_opt
+    if ext_l2l_T is not None:
+        ext_l2l_err = {
+            "rot_error_deg": round(
+                _rotation_error_deg(T_AB_opt[:3, :3], ext_l2l_T[:3, :3]), 4
+            ),
+            "trans_xy_error_m": round(
+                float(np.linalg.norm(T_AB_opt[:2, 3] - ext_l2l_T[:2, 3])), 4
+            ),
+            "trans_z_error_m": round(abs(float(T_AB_opt[2, 3] - ext_l2l_T[2, 3])), 4),
+        }
+
     return {
         "T_I_A": T_IA_opt,
         "T_I_B": T_IB_opt,
-        "T_A_B": np.linalg.inv(T_IA_opt) @ T_IB_opt,
-        "tau_a_s": screened["tau_a_init"],
-        "tau_b_s": screened["tau_b_init"],
+        "T_A_B": T_AB_opt,
+        "tau_a_s": tau_a_out,
+        "tau_b_s": tau_b_out,
         "z_cm_prior_m": z_cm_prior,
+        "external_l2l_error": ext_l2l_err,
         "cost": float(sol.cost),
         "solver": {
             "success": bool(sol.success),
@@ -1547,6 +1776,8 @@ def _evaluate_l2l_window_influence(
     cfg: JointCalibrationConfig,
     T_I_A_init: np.ndarray,
     T_I_B_init: np.ndarray,
+    frame_a: str | None = None,
+    frame_b: str | None = None,
 ) -> dict[str, Any]:
     """Post-run deletion sensitivity with the original factors and priors fixed."""
     window_ids = list(dict.fromkeys(edge["window_id"] for edge in l2l_edges))
@@ -1603,6 +1834,8 @@ def _evaluate_l2l_window_influence(
             cfg=cfg,
             T_I_A_init=T_I_A_init,
             T_I_B_init=T_I_B_init,
+            frame_a=frame_a,
+            frame_b=frame_b,
         )
         changes = {}
         if omitted_solution["solver"]["success"]:
@@ -1649,6 +1882,8 @@ def _solve_turn_imu_ba_v3(
     batch_b: dict[str, Any],
     cfg: JointCalibrationConfig,
     segment_batches: list[dict[str, Any]] | None = None,
+    frame_a: str | None = None,
+    frame_b: str | None = None,
 ) -> dict[str, Any]:
     """v3: Tightly-coupled 100 Hz IMU-preintegrated dual-LiDAR plane BA over turn
     windows + velocity-level kinematic consistency + static L2L + gravity + gyro.
@@ -1751,14 +1986,30 @@ def _solve_turn_imu_ba_v3(
     z_cm_v2 = 0.5 * float(T_IA_curr[2, 3] + T_IB_curr[2, 3])
 
     l2l_whiteners = [_safe_cholesky_whitener(e["info_matrix_6d"]) for e in l2l_edges]
+    ext_l2l_T: np.ndarray | None = None
+    ext_l2l_w: np.ndarray | None = None
+    if cfg.external_l2l_yaml is not None:
+        ext_l2l_T = _load_aligned_external_l2l(cfg.external_l2l_yaml, frame_a, frame_b)
+        w_er = 1.0 / math.radians(max(1e-3, cfg.external_l2l_rot_sigma_deg))
+        w_et = 1.0 / max(1e-4, cfg.external_l2l_trans_sigma_m)
+        ext_l2l_w = np.array([w_er, w_er, w_er, w_et, w_et, w_et], dtype=np.float64)
     w_grav = 1.0 / math.radians(cfg.gravity_sigma_deg)
     w_z_lock = 1.0 / max(1e-4, cfg.v3_z_lock_sigma_m)
     w_gyro = 1.0 / cfg.v3_gyro_sigma_rad_s
     w_tau_prior = 1.0 / max(1e-4, cfg.v3_tau_prior_sigma_s)
-    w_dtau_prior = 1.0 / max(1e-4, cfg.v3_dtau_prior_sigma_s)
+    w_dtau_prior = 1.0 / max(
+        1e-4,
+        cfg.dual_tau_diff_sigma_s if cfg.shared_dual_tau else cfg.v3_dtau_prior_sigma_s,
+    )
     tau_a_l2i = float(screened["tau_a_init"])
     tau_b_l2i = float(screened["tau_b_init"])
-    dtau_l2i = tau_a_l2i - tau_b_l2i
+    if cfg.shared_dual_tau:
+        tau_mid_l2i = 0.5 * (tau_a_l2i + tau_b_l2i)
+        tau_a_l2i = tau_mid_l2i
+        tau_b_l2i = tau_mid_l2i
+        dtau_l2i = 0.0
+    else:
+        dtau_l2i = tau_a_l2i - tau_b_l2i
 
     def _full_gyro_rmse(
         R_IA: np.ndarray, tau_a: float, R_IB: np.ndarray, tau_b: float
@@ -2186,6 +2437,32 @@ def _solve_turn_imu_ba_v3(
                             )
                             J_edge[:, col] = (r_p - r_edge) / eps
                         jac_chunks.append(J_edge)
+                if ext_l2l_T is not None and ext_l2l_w is not None:
+                    ext_inv = np.linalg.inv(ext_l2l_T)
+                    r_ext = ext_l2l_w * _se3_log6(ext_inv @ T_AB_pred)
+                    res_chunks.append(r_ext)
+                    if compute_jac:
+                        J_ext = np.zeros((6, n_p), dtype=np.float64)
+                        eps = 1e-6
+                        for col in range(12):
+                            dx_c = np.zeros(12, dtype=np.float64)
+                            dx_c[col] = eps
+                            Rp_a = (
+                                Rot.from_rotvec(x[0:3] + dx_c[0:3]).as_matrix()
+                                @ T_IA_s[:3, :3]
+                            )
+                            tp_a = T_IA_s[:3, 3] + x[3:6] + dx_c[3:6]
+                            Rp_b = (
+                                Rot.from_rotvec(x[6:9] + dx_c[6:9]).as_matrix()
+                                @ T_IB_s[:3, :3]
+                            )
+                            tp_b = T_IB_s[:3, 3] + x[9:12] + dx_c[9:12]
+                            T_AB_p = np.linalg.inv(
+                                _se3_from_rt(Rp_a, tp_a)
+                            ) @ _se3_from_rt(Rp_b, tp_b)
+                            r_p = ext_l2l_w * _se3_log6(ext_inv @ T_AB_p)
+                            J_ext[:, col] = (r_p - r_ext) / eps
+                        jac_chunks.append(J_ext)
 
                 # Gravity-ground alignment
                 for gw in screened["gravity_windows"]:
@@ -2284,16 +2561,38 @@ def _solve_turn_imu_ba_v3(
                     return r_vec
                 return r_vec, np.vstack(jac_chunks)
 
+            def _expand_v3_dx(x_opt: np.ndarray) -> np.ndarray:
+                if not cfg.shared_dual_tau:
+                    return x_opt
+                x_full = np.empty(n_p, dtype=np.float64)
+                x_full[:12] = x_opt[:12]
+                x_full[12] = x_opt[12]
+                x_full[13] = x_opt[12]
+                x_full[14:] = x_opt[13:]
+                return x_full
+
+            def _collapse_v3_jac(J_full: np.ndarray) -> np.ndarray:
+                if not cfg.shared_dual_tau:
+                    return J_full
+                J_opt = np.empty((J_full.shape[0], n_p - 1), dtype=np.float64)
+                J_opt[:, :12] = J_full[:, :12]
+                J_opt[:, 12] = J_full[:, 12] + J_full[:, 13]
+                J_opt[:, 13:] = J_full[:, 14:]
+                return J_opt
+
+            n_opt = n_p - 1 if cfg.shared_dual_tau else n_p
             sol = least_squares(
-                lambda x: _eval_v3(x, compute_jac=False),
-                np.zeros(n_p, dtype=np.float64),
-                jac=lambda x: _eval_v3(x, compute_jac=True)[1],
+                lambda x: _eval_v3(_expand_v3_dx(x), compute_jac=False),
+                np.zeros(n_opt, dtype=np.float64),
+                jac=lambda x: _collapse_v3_jac(
+                    _eval_v3(_expand_v3_dx(x), compute_jac=True)[1]
+                ),
                 method="trf",
                 loss="huber",
                 f_scale=2.5,
                 max_nfev=35,
             )
-            dx = sol.x
+            dx = _expand_v3_dx(sol.x)
             T_IA_s = _se3_from_rt(
                 Rot.from_rotvec(dx[0:3]).as_matrix() @ T_IA_s[:3, :3],
                 T_IA_s[:3, 3] + dx[3:6],
@@ -2302,8 +2601,12 @@ def _solve_turn_imu_ba_v3(
                 Rot.from_rotvec(dx[6:9]).as_matrix() @ T_IB_s[:3, :3],
                 T_IB_s[:3, 3] + dx[9:12],
             )
-            tau_a_s = float(np.clip(tau_a_s + dx[12], -0.25, 0.25))
-            tau_b_s = float(np.clip(tau_b_s + dx[13], -0.25, 0.25))
+            if cfg.shared_dual_tau:
+                tau_a_s = float(np.clip(tau_a_s + dx[12], -0.25, 0.25))
+                tau_b_s = tau_a_s
+            else:
+                tau_a_s = float(np.clip(tau_a_s + dx[12], -0.25, 0.25))
+                tau_b_s = float(np.clip(tau_b_s + dx[13], -0.25, 0.25))
             for sub_pos in range(n_sub):
                 p_off = 14 + 5 * sub_pos
                 v_sub[sub_pos] += dx[p_off : p_off + 3]
@@ -2403,13 +2706,27 @@ def _solve_turn_imu_ba_v3(
         0.5 * (H_calib[12:14, 12:14] + H_calib[12:14, 12:14].T)
     )
 
+    T_AB_v3 = np.linalg.inv(T_IA_curr) @ T_IB_curr
+    ext_l2l_err_v3: dict[str, float] | None = None
+    if ext_l2l_T is not None:
+        ext_l2l_err_v3 = {
+            "rot_error_deg": round(
+                _rotation_error_deg(T_AB_v3[:3, :3], ext_l2l_T[:3, :3]), 4
+            ),
+            "trans_xy_error_m": round(
+                float(np.linalg.norm(T_AB_v3[:2, 3] - ext_l2l_T[:2, 3])), 4
+            ),
+            "trans_z_error_m": round(abs(float(T_AB_v3[2, 3] - ext_l2l_T[2, 3])), 4),
+        }
+
     return {
         "T_I_A": T_IA_curr,
         "T_I_B": T_IB_curr,
-        "T_A_B": np.linalg.inv(T_IA_curr) @ T_IB_curr,
+        "T_A_B": T_AB_v3,
         "tau_a_s": tau_a_curr,
         "tau_b_s": tau_b_curr,
         "z_cm_prior_m": z_cm_prior,
+        "external_l2l_error": ext_l2l_err_v3,
         "v2_turn_wall_sigma_cm": float(v2_turn_sigma_cm),
         "v3_turn_wall_sigma_cm": float(v3_turn_sigma_cm),
         "loto_v2_turn_wall_sigma_cm": loto_v2_mean,
@@ -2457,6 +2774,8 @@ def _solution_summary(
             "sensor_b_rot_deg": dT_b_rot,
             "sensor_b_trans_m": dT_b_t,
         },
+        "external_l2l_error": sol.get("external_l2l_error"),
+        "z_cm_prior_m": sol.get("z_cm_prior_m"),
         "observability": sol.get("observability", {}),
         "solver": sol.get("solver", {}),
     }
@@ -2560,6 +2879,17 @@ def run_joint_dual_calibration(
 
     access_a = FastCanonicalScanAccess(Path(dataset_a))
     access_b = FastCanonicalScanAccess(Path(dataset_b))
+    frame_imu = access_a.imu_frame
+    frame_a = (
+        access_a.lidar_frame
+        if access_a.lidar_frame != access_b.lidar_frame
+        else label_a
+    )
+    frame_b = (
+        access_b.lidar_frame
+        if access_a.lidar_frame != access_b.lidar_frame
+        else label_b
+    )
     result_a = parse_detailed_gril_result(Path(run_dir_a) / "GRIL_Calib_result.txt")
     result_b = parse_detailed_gril_result(Path(run_dir_b) / "GRIL_Calib_result.txt")
     batch_a = parse_batch_trace_arrays(Path(run_dir_a) / "GRIL_batch_trace_v1.txt")
@@ -2613,6 +2943,8 @@ def run_joint_dual_calibration(
         H_rot_b=H_rot_b,
         H_trans_b=H_trans_b,
         cfg=config,
+        frame_a=frame_a,
+        frame_b=frame_b,
     )
     stages["v1"] = _solution_summary("v1_anisotropic_gicp_graph", sol_v1, screened)
     final_sol = sol_v1
@@ -2639,6 +2971,8 @@ def run_joint_dual_calibration(
                 cfg=config,
                 T_I_A_init=sol_v1["T_I_A"],
                 T_I_B_init=sol_v1["T_I_B"],
+                frame_a=frame_a,
+                frame_b=frame_b,
             )
             stages["v2"] = _solution_summary(
                 "v2_semantic_reflectivity_3dfov_graph", sol_v2, screened
@@ -2663,6 +2997,8 @@ def run_joint_dual_calibration(
             batch_a=batch_a,
             batch_b=batch_b,
             cfg=config,
+            frame_a=frame_a,
+            frame_b=frame_b,
         )
         stages["v3"] = _solution_summary("v3_turn_imu_preint_ba", sol_v3, screened)
         stages["v3"]["v2_turn_wall_sigma_cm"] = sol_v3.get("v2_turn_wall_sigma_cm")
@@ -2681,17 +3017,6 @@ def run_joint_dual_calibration(
             selected_stage = "v3"
 
     # Export standardized extrinsics for selected final stage + per-stage YAMLs
-    frame_imu = access_a.imu_frame
-    frame_a = (
-        access_a.lidar_frame
-        if access_a.lidar_frame != access_b.lidar_frame
-        else label_a
-    )
-    frame_b = (
-        access_b.lidar_frame
-        if access_a.lidar_frame != access_b.lidar_frame
-        else label_b
-    )
 
     def _export_stage_extrinsics(
         target_dir: Path, sol: dict[str, Any], tag: str
@@ -2700,19 +3025,32 @@ def run_joint_dual_calibration(
         pa = target_dir / extrinsics_filename(frame_imu, frame_a)
         pb = target_dir / extrinsics_filename(frame_imu, frame_b)
         pab = target_dir / extrinsics_filename(frame_a, frame_b)
+        h_meta = (
+            {"imu_height_anchored": True, "imu_height_m": float(config.imu_height_m)}
+            if config.imu_height_m is not None
+            else {}
+        )
         save_extrinsics_yaml(
             str(pa),
             parent_frame=frame_imu,
             child_frame=frame_a,
             matrix=sol["T_I_A"],
-            metadata={"time_offset_s": float(sol["tau_a_s"]), "stage": tag},
+            metadata={
+                "time_offset_s": float(sol["tau_a_s"]),
+                "stage": tag,
+                **h_meta,
+            },
         )
         save_extrinsics_yaml(
             str(pb),
             parent_frame=frame_imu,
             child_frame=frame_b,
             matrix=sol["T_I_B"],
-            metadata={"time_offset_s": float(sol["tau_b_s"]), "stage": tag},
+            metadata={
+                "time_offset_s": float(sol["tau_b_s"]),
+                "stage": tag,
+                **h_meta,
+            },
         )
         save_extrinsics_yaml(
             str(pab),
@@ -2748,6 +3086,12 @@ def run_joint_dual_calibration(
     screening_report = {
         "static_windows_accepted": len(screened["static_windows"]),
         "static_candidates": screened["static_screening_log"],
+        "effective_feature_timing_sensor_a": screened[
+            "effective_feature_timing_sensor_a"
+        ],
+        "effective_feature_timing_sensor_b": screened[
+            "effective_feature_timing_sensor_b"
+        ],
         "gravity_windows_accepted": len(screened["gravity_windows"]),
         "turn_windows_accepted": len(screened["turn_windows"]),
         "turn_candidates": screened["turn_screening_log"],
@@ -2791,6 +3135,8 @@ def run_joint_dual_calibration(
             cfg=config,
             T_I_A_init=sol_v1["T_I_A"],
             T_I_B_init=sol_v1["T_I_B"],
+            frame_a=frame_a,
+            frame_b=frame_b,
         )
     else:
         window_influence = {
@@ -2808,6 +3154,19 @@ def run_joint_dual_calibration(
         "verdict_scope": "common_mode_excitation_only",
         "requested_mode": mode,
         "selected_stage": selected_stage,
+        "config": {
+            k: (
+                str(v)
+                if isinstance(v, Path)
+                else (
+                    list(v)
+                    if isinstance(v, tuple)
+                    else v
+                )
+            )
+            for k, v in config.__dict__.items()
+            if isinstance(v, (str, int, float, bool, type(None), Path, tuple, list))
+        },
         "semantic_fallback_to_gicp": mode != "v1" and not edges_v2,
         "frames": {"imu": frame_imu, "sensor_a": frame_a, "sensor_b": frame_b},
         "extrinsic_files": exported_final,
@@ -2818,6 +3177,10 @@ def run_joint_dual_calibration(
             "static_windows": len(screened["static_windows"]),
             "gravity_windows": len(screened["gravity_windows"]),
             "turn_windows": len(screened["turn_windows"]),
+        },
+        "effective_feature_timing": {
+            "sensor_a": screened["effective_feature_timing_sensor_a"],
+            "sensor_b": screened["effective_feature_timing_sensor_b"],
         },
         "stages": stages,
         "final": stages[selected_stage],
@@ -2902,6 +3265,11 @@ def run_joint_dual_calibration(
         "coverage_ratio_all_segments": 1.0,
         "dropped_scans": [],
     }
+    h_meta_out = (
+        {"imu_height_anchored": True, "imu_height_m": float(config.imu_height_m)}
+        if config.imu_height_m is not None
+        else None
+    )
     paradigm = _write_dual_paradigm(
         output_dir=output_dir,
         frame_imu=frame_imu,
@@ -2916,6 +3284,7 @@ def run_joint_dual_calibration(
         segment_rows=[single_row],
         report=report,
         cross_segment_spread=None,
+        extra_extrinsic_metadata=h_meta_out,
     )
     report["paradigm_artifacts"] = paradigm
     (output_dir / "joint_calibration_result.yaml").write_text(
@@ -2940,6 +3309,7 @@ def _write_dual_paradigm(
     report: dict[str, Any],
     cross_segment_spread: dict[str, Any] | None,
     holdout_report: dict[str, Any] | None = None,
+    extra_extrinsic_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     healthy_edges = sum(
         1
@@ -3074,13 +3444,25 @@ def _write_dual_paradigm(
         "holdout_verdict": holdout_report.get("verdict") if holdout_report else None,
         "statuses": {g["name"]: g["status"] for g in gates},
     }
+    ho_pillars = (holdout_report or {}).get("pillars") or {}
+    ho_static = ho_pillars.get("static_dual_overlay") or {}
+    ho_cycle = ho_pillars.get("l2l_cycle_consistency") or {}
     fine_metrics = {
         "final_extrinsics": report.get("final"),
         "selected_stage": selected_stage,
         "common_mode_excitation_metrics": excitation_gate.get("metrics", {}),
         "cross_segment_spread": cross_segment_spread,
         "l2l_edge_count": len(active_edges),
+        "total_l2l_edges": len(active_edges),
         "healthy_l2l_edge_count": healthy_edges,
+        "healthy_l2l_edges": healthy_edges,
+        "holdout_wall_gap_cm": ho_static.get("max_abs_wall_gap_cm"),
+        "holdout_p3_rot_deg": ho_cycle.get("loop_rotation_residual_deg"),
+        "holdout_p3_trans_cm": (
+            float(ho_cycle["loop_translation_residual_m"]) * 100.0
+            if ho_cycle.get("loop_translation_residual_m") is not None
+            else None
+        ),
         "holdout_validation": holdout_report,
     }
     analysis_details = {
@@ -3106,6 +3488,7 @@ def _write_dual_paradigm(
         )
         for fig_p in figs:
             extra_visuals.append(str(fig_p))
+    extra_meta = dict(extra_extrinsic_metadata or {})
     paradigm = write_lidar2imu_paradigm_outputs(
         output_dir=output_dir,
         module_name="lidar2imu_joint_dual_calib",
@@ -3119,6 +3502,7 @@ def _write_dual_paradigm(
                 "metadata": {
                     "time_offset_s": float(final_sol["tau_a_s"]),
                     "stage": selected_stage,
+                    **extra_meta,
                 },
             },
             {
@@ -3128,6 +3512,7 @@ def _write_dual_paradigm(
                 "metadata": {
                     "time_offset_s": float(final_sol["tau_b_s"]),
                     "stage": selected_stage,
+                    **extra_meta,
                 },
             },
         ],
@@ -3141,6 +3526,11 @@ def _write_dual_paradigm(
         fail_recommendation="reject_joint_extrinsics_and_fix_diagnosed_issues",
         extra_visual_artifacts=extra_visuals,
         analysis_details=analysis_details,
+        config_summary={
+            "selected_stage": selected_stage,
+            "config": report.get("config"),
+            "extra_extrinsic_metadata": extra_meta,
+        },
     )
     # Re-write sensor_a -> sensor_b extrinsic in extrinsics/ to ensure it stays present
     save_extrinsics_yaml(
@@ -3656,6 +4046,11 @@ def run_joint_dual_calibration_segmented(
         )
 
     # Extract static shared-FoV L2L & gravity windows from 3-10s static anchors
+    # Defer static-anchor ground fitting until T_IA_mean/T_IB_mean exist so
+    # ground heights are projected along IMU/gravity Z (matching screening).
+    pending_static_gravity: list[
+        tuple[str, np.ndarray, np.ndarray, np.ndarray]
+    ] = []
     for st_ent in static_anchor_entries:
         acc_sa = FastCanonicalScanAccess(Path(st_ent["dataset_a_manifest"]))
         acc_sb = FastCanonicalScanAccess(Path(st_ent["dataset_b_manifest"]))
@@ -3681,24 +4076,7 @@ def run_joint_dual_calibration_segmented(
             pa_s = acc_sa.read_scan(mid_a)[0]
             pb_s = acc_sb.read_scan(mid_b)[0]
             if len(pa_s) >= 40 and len(pb_s) >= 40:
-                na, _, _ = _fit_ground_plane_ransac(
-                    pa_s, z_hint=float(np.percentile(pa_s[:, 2], 12))
-                )
-                nb, _, _ = _fit_ground_plane_ransac(
-                    pb_s, z_hint=float(np.percentile(pb_s[:, 2], 12))
-                )
-                if na[2] < 0.0:
-                    na = -na
-                if nb[2] < 0.0:
-                    nb = -nb
-                all_gravity.append(
-                    {
-                        "segment_id": st_ent["segment_id"],
-                        "u_g_imu": u_g,
-                        "n_a_lidar": na,
-                        "n_b_lidar": nb,
-                    }
-                )
+                pending_static_gravity.append((st_ent["segment_id"], u_g, pa_s, pb_s))
 
     if not all_static:
         raise RuntimeError(
@@ -3714,6 +4092,33 @@ def run_joint_dual_calibration_segmented(
     n_seg = float(len(active_specs))
     T_IA_mean = _mean_se3(T_IA_good if T_IA_good else T_IA_inits)
     T_IB_mean = _mean_se3(T_IB_good if T_IB_good else T_IB_inits)
+    for seg_id_st, u_g, pa_s, pb_s in pending_static_gravity:
+        R_ia_m, t_ia_m = T_IA_mean[:3, :3], T_IA_mean[:3, 3]
+        R_ib_m, t_ib_m = T_IB_mean[:3, :3], T_IB_mean[:3, 3]
+        pts_a_i = pa_s @ R_ia_m.T + t_ia_m
+        pts_b_i = pb_s @ R_ib_m.T + t_ib_m
+        z_hint_st = float(
+            np.percentile(np.concatenate([pts_a_i[:, 2], pts_b_i[:, 2]]), 12)
+        )
+        n_a_i, d_a_i, _ = _fit_ground_plane_ransac(pts_a_i, z_hint=z_hint_st)
+        n_b_i, d_b_i, _ = _fit_ground_plane_ransac(pts_b_i, z_hint=z_hint_st)
+        if float(n_a_i[2]) < 0.7 or float(n_b_i[2]) < 0.7:
+            continue
+        na_l = R_ia_m.T @ n_a_i
+        nb_l = R_ib_m.T @ n_b_i
+        ha_l = float(d_a_i + n_a_i @ t_ia_m) / float(n_a_i[2])
+        hb_l = float(d_b_i + n_b_i @ t_ib_m) / float(n_b_i[2])
+        all_gravity.append(
+            {
+                "segment_id": seg_id_st,
+                "u_g_imu": u_g,
+                "n_a_lidar": na_l / max(1e-9, float(np.linalg.norm(na_l))),
+                "n_b_lidar": nb_l / max(1e-9, float(np.linalg.norm(nb_l))),
+                "h_a_lidar_ground_m": ha_l,
+                "h_b_lidar_ground_m": hb_l,
+                "h_lidar_ground_m": 0.5 * (ha_l + hb_l),
+            }
+        )
     if solver_mode == "preint":
         # Pool all yaw-excited segments jointly per sensor so short (~15-30s)
         # segments do not collapse T_AB_init near zero before v1/v2 L2L matching.
@@ -3776,6 +4181,8 @@ def run_joint_dual_calibration_segmented(
         H_rot_b=H_rot_b,
         H_trans_b=H_trans_b,
         cfg=config,
+        frame_a=frame_a,
+        frame_b=frame_b,
     )
     stages["v1"] = _solution_summary("v1_anisotropic_gicp_graph", sol_v1, screened)
     final_sol = sol_v1
@@ -3824,6 +4231,8 @@ def run_joint_dual_calibration_segmented(
                 cfg=config,
                 T_I_A_init=sol_v1["T_I_A"],
                 T_I_B_init=sol_v1["T_I_B"],
+                frame_a=frame_a,
+                frame_b=frame_b,
             )
             stages["v2"] = _solution_summary(
                 "v2_semantic_reflectivity_3dfov_graph", sol_v2, screened
@@ -3836,21 +4245,72 @@ def run_joint_dual_calibration_segmented(
         tagged_edges = [
             {**e, "sensor_a": label_a, "sensor_b": label_b} for e in active_edges_pre
         ]
-        z_cm_pre = (
-            float(config.z_cm_prior_m)
-            if config.z_cm_prior_m is not None
-            else (
+        ext_T_pre: np.ndarray | None = None
+        if config.external_l2l_yaml is not None:
+            ext_T_pre = _load_aligned_external_l2l(
+                config.external_l2l_yaml, frame_a, frame_b
+            )
+            w_er = 1.0 / math.radians(max(1e-3, config.external_l2l_rot_sigma_deg))
+            w_et = 1.0 / max(1e-4, config.external_l2l_trans_sigma_m)
+            tagged_edges.append(
+                {
+                    "sensor_a": label_a,
+                    "sensor_b": label_b,
+                    "transformation": ext_T_pre,
+                    "info_matrix_6d": np.diag(
+                        [w_er**2, w_er**2, w_er**2, w_et**2, w_et**2, w_et**2]
+                    ),
+                    "consensus_outlier": False,
+                }
+            )
+        if config.z_cm_prior_m is not None:
+            z_cm_pre = float(config.z_cm_prior_m)
+        elif config.imu_height_m is not None:
+            g_h = [
+                float(gw["h_lidar_ground_m"])
+                for gw in all_gravity
+                if gw.get("h_lidar_ground_m") is not None
+            ]
+            z_cm_pre = (
+                float(np.median(g_h)) - float(config.imu_height_m)
+                if g_h
+                else (
+                    float(np.median(z_cm_gril_samples))
+                    if z_cm_gril_samples
+                    else 0.5
+                    * float(final_sol["T_I_A"][2, 3] + final_sol["T_I_B"][2, 3])
+                )
+            )
+        else:
+            z_cm_pre = (
                 float(np.median(z_cm_gril_samples))
                 if z_cm_gril_samples
                 else 0.5 * float(final_sol["T_I_A"][2, 3] + final_sol["T_I_B"][2, 3])
             )
-        )
+        sensor_z_priors_pre: dict[str, float] | None = None
+        if config.z_cm_prior_m is None and config.imu_height_m is not None:
+            g_ha = [
+                float(gw["h_a_lidar_ground_m"])
+                for gw in all_gravity
+                if gw.get("h_a_lidar_ground_m") is not None
+            ]
+            g_hb = [
+                float(gw["h_b_lidar_ground_m"])
+                for gw in all_gravity
+                if gw.get("h_b_lidar_ground_m") is not None
+            ]
+            if g_ha and g_hb:
+                sensor_z_priors_pre = {
+                    label_a: float(np.median(g_ha)) - float(config.imu_height_m),
+                    label_b: float(np.median(g_hb)) - float(config.imu_height_m),
+                }
         preint_joint = solve_preint_multi_lidar_joint(
             {label_a: traces_a, label_b: traces_b},
             l2l_edges=tagged_edges,
             gravity_windows=all_gravity,
             z_cm_prior_m=z_cm_pre,
             z_cm_prior_sigma_m=config.z_cm_prior_sigma_m,
+            sensor_z_priors_m=sensor_z_priors_pre,
             rotation_seeds={
                 label_a: final_sol["T_I_A"][:3, :3],
                 label_b: final_sol["T_I_B"][:3, :3],
@@ -3859,18 +4319,37 @@ def run_joint_dual_calibration_segmented(
                 label_a: final_sol["T_I_A"][:3, 3],
                 label_b: final_sol["T_I_B"][:3, 3],
             },
-            cfg=PreintCalibConfig(share_time_offset=share_time_offset),
+            cfg=PreintCalibConfig(
+                share_time_offset=share_time_offset,
+                share_cross_sensor_tau=bool(config.shared_dual_tau),
+                gravity_sigma_deg=float(config.gravity_sigma_deg),
+            ),
         )
         sa = preint_joint["sensors"][label_a]
         sb = preint_joint["sensors"][label_b]
         T_IA_p = np.asarray(sa["T_I_L"], dtype=np.float64)
         T_IB_p = np.asarray(sb["T_I_L"], dtype=np.float64)
+        T_AB_p = np.linalg.inv(T_IA_p) @ T_IB_p
+        ext_err_pre: dict[str, float] | None = None
+        if ext_T_pre is not None:
+            ext_err_pre = {
+                "rot_error_deg": round(
+                    _rotation_error_deg(T_AB_p[:3, :3], ext_T_pre[:3, :3]), 4
+                ),
+                "trans_xy_error_m": round(
+                    float(np.linalg.norm(T_AB_p[:2, 3] - ext_T_pre[:2, 3])), 4
+                ),
+                "trans_z_error_m": round(abs(float(T_AB_p[2, 3] - ext_T_pre[2, 3])), 4),
+            }
         sol_pre = {
             "T_I_A": T_IA_p,
             "T_I_B": T_IB_p,
-            "T_A_B": np.linalg.inv(T_IA_p) @ T_IB_p,
+            "T_A_B": T_AB_p,
             "tau_a_s": float(sa["time_offset_s"]),
             "tau_b_s": float(sb["time_offset_s"]),
+            "z_cm_prior_m": None if sensor_z_priors_pre else z_cm_pre,
+            "sensor_z_priors_m": sensor_z_priors_pre,
+            "external_l2l_error": ext_err_pre,
             "observability": preint_joint["observability"],
             "solver": {
                 "solver": "windowed_se3_preintegration",
@@ -3897,6 +4376,8 @@ def run_joint_dual_calibration_segmented(
             batch_b=segment_batches[0]["batch_b"],
             cfg=config,
             segment_batches=segment_batches,
+            frame_a=frame_a,
+            frame_b=frame_b,
         )
         stages["v3"] = _solution_summary("v3_turn_imu_preint_ba", sol_v3, screened)
         stages["v3"]["reverted_to_v2"] = sol_v3.get("reverted_to_v2", False)
@@ -3998,6 +4479,8 @@ def run_joint_dual_calibration_segmented(
             cfg=config,
             T_I_A_init=sol_v1["T_I_A"],
             T_I_B_init=sol_v1["T_I_B"],
+            frame_a=frame_a,
+            frame_b=frame_b,
         )
         if selected_stage == "v2"
         else {"status": "not_evaluated", "reason": "requires_selected_v2_graph"}
@@ -4095,6 +4578,11 @@ def run_joint_dual_calibration_segmented(
             evaluate_dual_lidar2imu_diagnostics,
         )
 
+        h_meta_seg = (
+            {"imu_height_anchored": True, "imu_height_m": float(config.imu_height_m)}
+            if config.imu_height_m is not None
+            else {}
+        )
         save_extrinsics_yaml(
             str(pa),
             parent_frame=frame_imu,
@@ -4103,6 +4591,7 @@ def run_joint_dual_calibration_segmented(
             metadata={
                 "time_offset_s": float(final_sol["tau_a_s"]),
                 "stage": selected_stage,
+                **h_meta_seg,
             },
         )
         save_extrinsics_yaml(
@@ -4113,6 +4602,7 @@ def run_joint_dual_calibration_segmented(
             metadata={
                 "time_offset_s": float(final_sol["tau_b_s"]),
                 "stage": selected_stage,
+                **h_meta_seg,
             },
         )
         holdout_report = evaluate_dual_lidar2imu_diagnostics(
@@ -4137,6 +4627,15 @@ def run_joint_dual_calibration_segmented(
         "verdict_scope": "common_mode_excitation_only",
         "requested_mode": mode,
         "selected_stage": selected_stage,
+        "config": {
+            k: (
+                str(v)
+                if isinstance(v, Path)
+                else (list(v) if isinstance(v, tuple) else v)
+            )
+            for k, v in config.__dict__.items()
+            if isinstance(v, (str, int, float, bool, type(None), Path, tuple, list))
+        },
         "semantic_fallback_to_gicp": mode != "v1" and not edges_v2,
         "frames": {"imu": frame_imu, "sensor_a": frame_a, "sensor_b": frame_b},
         "extrinsic_files": exported_final,
@@ -4152,6 +4651,11 @@ def run_joint_dual_calibration_segmented(
         "stages": stages,
         "final": stages[selected_stage],
     }
+    h_meta_seg_out = (
+        {"imu_height_anchored": True, "imu_height_m": float(config.imu_height_m)}
+        if config.imu_height_m is not None
+        else None
+    )
     paradigm = _write_dual_paradigm(
         output_dir=output_dir,
         frame_imu=frame_imu,
@@ -4167,6 +4671,7 @@ def run_joint_dual_calibration_segmented(
         report=report,
         cross_segment_spread=cross_spread,
         holdout_report=holdout_report,
+        extra_extrinsic_metadata=h_meta_seg_out,
     )
     report["paradigm_artifacts"] = paradigm
     (output_dir / "joint_calibration_result.yaml").write_text(

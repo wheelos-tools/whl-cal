@@ -109,6 +109,7 @@ class LidarFrameData:
     normals: np.ndarray | None = None
     scan_indices: np.ndarray | None = None
     point_indices: np.ndarray | None = None
+    point_time_s: np.ndarray | None = None
 
 
 @dataclass
@@ -1165,7 +1166,19 @@ def register_semantic_l2l(
                     axis=1,
                 )
             )
-            valid = (dists <= max(max_corr * 1.35, 0.45)) & (dir_dot >= 0.88)
+            pole_max_dist_m = max_corr * 1.35
+            valid = (dists <= pole_max_dist_m) & (dir_dot >= 0.88)
+            line_dist = np.full(len(p_pred), np.nan, dtype=np.float64)
+            line_gate = valid.copy()
+            if max_corr <= 0.30 and np.any(valid):
+                v_idx = np.flatnonzero(valid)
+                d_vec = p_pred[v_idx] - prim_tgt.pole_points[nn_idx[v_idx]]
+                axis_tgt = prim_tgt.pole_directions[nn_idx[v_idx]]
+                proj = np.sum(d_vec * axis_tgt, axis=1, keepdims=True) * axis_tgt
+                perp_dist = np.linalg.norm(d_vec - proj, axis=1)
+                line_dist[v_idx] = perp_dist
+                line_gate[v_idx] = perp_dist <= max_corr
+                valid = valid & line_gate
             record_candidates(
                 stage,
                 "pole",
@@ -1174,14 +1187,16 @@ def register_semantic_l2l(
                 target=nn_idx,
                 distance=dists,
                 gates={
-                    "distance": dists <= max(max_corr * 1.35, 0.45),
+                    "distance": dists <= pole_max_dist_m,
                     "direction": dir_dot >= 0.88,
+                    "line_distance": line_gate,
                 },
-                values={"direction_dot": dir_dot},
+                values={"direction_dot": dir_dot, "line_distance_m": line_dist},
                 accepted=np.flatnonzero(valid),
                 thresholds={
-                    "distance_m": max(max_corr * 1.35, 0.45),
+                    "distance_m": pole_max_dist_m,
                     "direction_dot": 0.88,
+                    "line_distance_m": max_corr if max_corr <= 0.30 else None,
                 },
             )
             if np.any(valid):
@@ -1199,7 +1214,8 @@ def register_semantic_l2l(
             m_pred = prim_src.intensity_points @ R_curr.T + t_curr
             dists, nn_idx = tree_int_tgt.query(m_pred, k=1)
             z_diff = np.abs(prim_src.intensity_z - prim_tgt.intensity_z[nn_idx])
-            valid = (dists <= max(max_corr * 1.25, 0.35)) & (z_diff <= 2.5)
+            int_max_dist_m = max_corr * 1.25
+            valid = (dists <= int_max_dist_m) & (z_diff <= 2.5)
             record_candidates(
                 stage,
                 "intensity",
@@ -1208,13 +1224,13 @@ def register_semantic_l2l(
                 target=nn_idx,
                 distance=dists,
                 gates={
-                    "distance": dists <= max(max_corr * 1.25, 0.35),
+                    "distance": dists <= int_max_dist_m,
                     "intensity_delta": z_diff <= 2.5,
                 },
                 values={"intensity_delta": z_diff},
                 accepted=np.flatnonzero(valid),
                 thresholds={
-                    "distance_m": max(max_corr * 1.25, 0.35),
+                    "distance_m": int_max_dist_m,
                     "intensity_delta": 2.5,
                 },
             )

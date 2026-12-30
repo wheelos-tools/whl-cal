@@ -184,6 +184,94 @@ class SemanticRegistrationTests(unittest.TestCase):
         self.assertLess(rot_err_c, 0.30)
         self.assertLess(trans_err_c, 0.05)
 
+    def test_fine_stage_rejects_outlier_pole_among_inliers(self) -> None:
+        # Orthogonal walls, ground, and 3 clean poles anchor identity; 1 outlier
+        # pole is shifted by 0.32 m (inside old stale 0.45 m floor, outside
+        # tightened fine-stage 0.16*1.35=0.216 m and line_distance=0.16 m gates).
+        gx, gy = np.meshgrid(np.linspace(-6.0, 6.0, 18), np.linspace(3.0, 15.0, 18))
+        gnd = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, -1.0)])
+        wy, wz = np.meshgrid(np.linspace(-5.0, 10.0, 40), np.linspace(0.0, 2.5, 16))
+        wall1 = np.column_stack([np.full(wy.size, 8.0), wy.ravel(), wz.ravel()])
+        wall2 = np.column_stack([wy.ravel(), np.full(wy.size, 12.0), wz.ravel()])
+
+        th = np.linspace(0.0, 2.0 * np.pi, 10, endpoint=False)
+        zz = np.linspace(0.0, 3.0, 20)
+        tt, zzz = np.meshgrid(th, zz)
+        pole_xy = [(2.0, 6.0), (-2.0, 6.0), (2.0, 10.0), (-2.0, 10.0)]
+        poles_tgt_list = []
+        poles_src_list = []
+        for idx, (px, py) in enumerate(pole_xy):
+            pole = np.column_stack(
+                [
+                    px + 0.08 * np.cos(tt.ravel()),
+                    py + 0.08 * np.sin(tt.ravel()),
+                    zzz.ravel(),
+                ]
+            )
+            poles_tgt_list.append(pole)
+            pole_s = pole.copy()
+            if idx == 3:
+                pole_s[:, 0] += 0.32  # Single 32 cm outlier pole
+            poles_src_list.append(pole_s)
+
+        pts_tgt = np.vstack([gnd, wall1, wall2, *poles_tgt_list])
+        pts_src = np.vstack([gnd, wall1, wall2, *poles_src_list])
+        res = register_semantic_l2l(
+            LidarFrameData(points=pts_src),
+            LidarFrameData(points=pts_tgt),
+            np.eye(4, dtype=np.float64),
+            vis_cfg=VisibilityConfig(reciprocal_check=True),
+        )
+        self.assertTrue(res["success"])
+        self.assertGreater(res["source_stats"]["pole"], 30)
+        self.assertGreater(res["channel_matches"]["pole"], 20)
+        # Only the 3 clean poles remain (outlier pole rejected -> rmse < 3 cm)
+        self.assertLess(res["channel_rmse_m"]["pole"], 0.03)
+        self.assertLess(res["channel_matches"]["pole"], res["source_stats"]["pole"])
+        self.assertLess(float(np.linalg.norm(res["transformation"][:3, 3])), 0.02)
+
+    def test_fine_stage_rejects_outlier_intensity_among_inliers(self) -> None:
+        # Clean orthogonal walls, ground, and 20 retro-reflective markers anchor
+        # identity; inject 10 outlier markers offset by 0.28 m (inside the old
+        # stale 0.35 m floor, outside tightened fine-stage 0.16*1.25=0.20 m).
+        gx, gy = np.meshgrid(np.linspace(-6.0, 6.0, 20), np.linspace(3.0, 15.0, 20))
+        gnd = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, -1.0)])
+        wy, wz = np.meshgrid(np.linspace(-5.0, 10.0, 40), np.linspace(0.0, 2.5, 16))
+        wall1 = np.column_stack([np.full(wy.size, 8.0), wy.ravel(), wz.ravel()])
+        wall2 = np.column_stack([wy.ravel(), np.full(wy.size, 12.0), wz.ravel()])
+
+        mx_in, my_in = np.meshgrid(np.linspace(-3.0, 3.0, 5), np.linspace(5.0, 9.0, 4))
+        marks_in = np.column_stack(
+            [mx_in.ravel(), my_in.ravel(), np.full(mx_in.size, -0.99)]
+        )
+        mx_out, my_out = np.meshgrid(
+            np.linspace(-2.0, 2.0, 5), np.linspace(10.0, 11.0, 2)
+        )
+        marks_out_tgt = np.column_stack(
+            [mx_out.ravel(), my_out.ravel(), np.full(mx_out.size, -0.99)]
+        )
+        marks_out_src = marks_out_tgt.copy()
+        marks_out_src[:, 0] += 0.28  # 28 cm spurious shift
+
+        pts_tgt = np.vstack([gnd, wall1, wall2, marks_in, marks_out_tgt])
+        pts_src = np.vstack([gnd, wall1, wall2, marks_in, marks_out_src])
+        int_tgt = np.full(len(pts_tgt), 20.0)
+        int_src = np.full(len(pts_src), 20.0)
+        n_marks = len(marks_in) + len(marks_out_tgt)
+        int_tgt[-n_marks:] = 240.0
+        int_src[-n_marks:] = 240.0
+
+        res = register_semantic_l2l(
+            LidarFrameData(points=pts_src, intensity=int_src),
+            LidarFrameData(points=pts_tgt, intensity=int_tgt),
+            np.eye(4, dtype=np.float64),
+            vis_cfg=VisibilityConfig(reciprocal_check=True),
+        )
+        self.assertTrue(res["success"])
+        self.assertGreaterEqual(res["channel_matches"]["intensity"], len(marks_in))
+        self.assertLessEqual(res["channel_matches"]["intensity"], len(marks_in))
+        self.assertLess(float(np.linalg.norm(res["transformation"][:3, 3])), 0.02)
+
 
 if __name__ == "__main__":
     unittest.main()

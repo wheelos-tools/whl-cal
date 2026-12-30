@@ -39,6 +39,7 @@ from lidar2imu.algorithms.segmented_calib import (
     _solve_multi_segment_joint,
     _tangent_basis_s2,
 )
+from lidar2imu.dataset_io import load_dataset
 from lidar2imu.evaluation.dual_sensor_diagnostics import (
     COLOR_SENSOR_A,
     COLOR_SENSOR_B,
@@ -56,6 +57,7 @@ from lidar2imu.evaluation.quality_gates import (
 )
 from lidar2imu.evaluation.segment_diagnostics import (
     SegmentScreeningConfig,
+    _canonical_segment_ids,
     _discover_inputs,
     _render_html_document,
     _render_html_table,
@@ -95,6 +97,52 @@ class SegmentedDualCalibrationConfig:
     cache_dir_b: Path | None = None
 
 
+def _partition_canonical_dual_inputs(
+    items: list[Any],
+    cfg: SegmentedDualCalibrationConfig,
+) -> tuple[list[Path], list[Path], dict[str, Path], dict[str, Path]]:
+    screen_inputs_a: list[Path] = []
+    screen_inputs_b: list[Path] = []
+
+    for item in items:
+        p_c = Path(item)
+        manifest_path = p_c if p_c.is_file() else p_c / "dataset.yaml"
+        manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+        lidar_topic = str(((manifest.get("topics") or {}).get("lidar")) or "")
+        matched = False
+        if lidar_topic == cfg.lidar_a_topic:
+            screen_inputs_a.append(p_c)
+            matched = True
+        if lidar_topic == cfg.lidar_b_topic:
+            screen_inputs_b.append(p_c)
+            matched = True
+        if not matched:
+            raise ValueError(
+                f"Canonical dataset {manifest_path} has lidar_topic={lidar_topic!r} "
+                f"matching neither lidar_a_topic={cfg.lidar_a_topic!r} "
+                f"nor lidar_b_topic={cfg.lidar_b_topic!r}"
+            )
+
+    def _index_unique(paths: list[Path], sensor_label: str) -> dict[str, Path]:
+        seen_paths: set[Path] = set()
+        for p_c in paths:
+            rp = p_c.resolve()
+            if rp in seen_paths:
+                raise ValueError(
+                    f"Duplicate canonical dataset path for {sensor_label}: {p_c}"
+                )
+            seen_paths.add(rp)
+        ids = _canonical_segment_ids(paths)
+        mapping: dict[str, Path] = {}
+        for sid, p_c in zip(ids, paths):
+            mapping[sid] = p_c
+        return mapping
+
+    canon_by_id_a = _index_unique(screen_inputs_a, cfg.lidar_a_topic)
+    canon_by_id_b = _index_unique(screen_inputs_b, cfg.lidar_b_topic)
+    return screen_inputs_a, screen_inputs_b, canon_by_id_a, canon_by_id_b
+
+
 def _collect_sensor_segments(
     screen_report: dict[str, Any],
     *,
@@ -129,7 +177,15 @@ def _collect_sensor_segments(
             rec_files_arg = matched["record_files"]
             canon_arg = None
         else:
-            canon_arg = canon_by_id.get(sid)
+            lookup_ids = [sid, sm.get("parent_segment_id")]
+            canon_arg = next(
+                (
+                    canon_by_id[key]
+                    for key in lookup_ids
+                    if isinstance(key, str) and key in canon_by_id
+                ),
+                None,
+            )
             if canon_arg is None:
                 continue
             rec_files_arg = []
@@ -1664,25 +1720,30 @@ def calibrate_dual_segments(
 
     with tempfile.TemporaryDirectory(prefix="l2i-dual-seg-") as tmp_root:
         kind, items = _discover_inputs(inputs, Path(tmp_root))
-        screen_inputs = (
-            list(dict.fromkeys(Path(sc["record_files"][0]).parent for sc in items))
-            if kind == "record"
-            else items
-        )
+        canon_by_id_a: dict[str, Path] = {}
+        canon_by_id_b: dict[str, Path] = {}
+        if kind == "record":
+            screen_inputs = list(
+                dict.fromkeys(Path(sc["record_files"][0]).parent for sc in items)
+            )
+            screen_inputs_a = screen_inputs
+            screen_inputs_b = screen_inputs
+        else:
+            (
+                screen_inputs_a,
+                screen_inputs_b,
+                canon_by_id_a,
+                canon_by_id_b,
+            ) = _partition_canonical_dual_inputs(items, cfg)
         by_id: dict[str, Any] = {}
         by_files: dict[tuple[str, ...], Any] = {}
-        canon_by_id: dict[str, Path] = {}
         if kind == "record":
             for sc in items:
                 by_id[sc["scene_id"]] = sc
                 by_files[tuple(sorted(sc["record_files"]))] = sc
-        else:
-            for item in items:
-                p_c = Path(item)
-                canon_by_id[p_c.stem if p_c.is_file() else p_c.name] = p_c
 
         screen_a = screen_segments(
-            screen_inputs,
+            screen_inputs_a,
             output_dir / "screening_a",
             SegmentScreeningConfig(
                 lidar_topic=cfg.lidar_a_topic,
@@ -1694,7 +1755,7 @@ def calibrate_dual_segments(
             cache_dir=cache_a,
         )
         screen_b = screen_segments(
-            screen_inputs,
+            screen_inputs_b,
             output_dir / "screening_b",
             SegmentScreeningConfig(
                 lidar_topic=cfg.lidar_b_topic,
@@ -1718,7 +1779,7 @@ def calibrate_dual_segments(
             screen_a,
             by_id=by_id,
             by_files=by_files,
-            canon_by_id=canon_by_id,
+            canon_by_id=canon_by_id_a,
             kind=kind,
             lidar_topic=cfg.lidar_a_topic,
             imu_topic_override=cfg.imu_topic,
@@ -1729,7 +1790,7 @@ def calibrate_dual_segments(
             screen_b,
             by_id=by_id,
             by_files=by_files,
-            canon_by_id=canon_by_id,
+            canon_by_id=canon_by_id_b,
             kind=kind,
             lidar_topic=cfg.lidar_b_topic,
             imu_topic_override=cfg.imu_topic,

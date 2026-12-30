@@ -16,8 +16,12 @@ calibration) to the repository's shared `common/evaluation.py` review contract:
 
 from __future__ import annotations
 
+import hashlib
 import html
 import os
+import shutil
+import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -411,6 +415,308 @@ def _build_customer_guidance(
     return reasons, guidance, vertical_z_note
 
 
+def collect_run_provenance(
+    *, config_summary: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Capture lightweight reproducibility metadata without failing outside git."""
+    git_sha = "unknown"
+    git_dirty: bool | None = None
+    repo_root = Path(__file__).resolve().parents[2]
+    try:
+        sha_out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if sha_out.returncode == 0 and sha_out.stdout.strip():
+            git_sha = sha_out.stdout.strip()
+        st_out = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=repo_root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if st_out.returncode == 0:
+            git_dirty = bool(st_out.stdout.strip())
+    except Exception:
+        pass
+    cfg_hash = None
+    if config_summary:
+        raw = yaml.safe_dump(_sanitize(config_summary), sort_keys=True)
+        cfg_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return {
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "config_hash": cfg_hash,
+    }
+
+
+def _materialize_review_figure(src: Path, dst: Path) -> Path:
+    """Hard-link into review_figures/ (single inode) with copy fallback."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.resolve() == dst.resolve():
+        return dst
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+    return dst
+
+
+def _build_precision_kpis(
+    *,
+    final_acceptance: dict[str, Any],
+    coarse_metrics: dict[str, Any] | None = None,
+    fine_metrics: dict[str, Any] | None = None,
+    segment_rows: list[dict[str, Any]] | None = None,
+    data_accounting: dict[str, Any] | None = None,
+    extrinsics_summary: dict[str, Any] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Build 4 precision-first KPI cards instead of process-only counters."""
+    gates = list(final_acceptance.get("gates") or [])
+    pass_cnt = sum(1 for g in gates if g.get("status") == "pass")
+    req_gates = [g for g in gates if g.get("severity", "required") == "required"]
+    req_pass = sum(1 for g in req_gates if g.get("status") == "pass")
+    cm = coarse_metrics or {}
+    fm = fine_metrics or {}
+    da = data_accounting or {}
+    rows = segment_rows or []
+
+    def _pick(*keys: str) -> Any:
+        for d in (fm, cm):
+            for k in keys:
+                if d.get(k) is not None:
+                    return d[k]
+        return None
+
+    # 1. Holdout alignment error (or verdict + wall gap)
+    p1_cm = _pick("holdout_wall_gap_cm", "p1_wall_gap_cm", "static_wall_gap_cm")
+    p3_rot = _pick("holdout_p3_rot_deg", "p3_rot_deg")
+    p3_t = _pick("holdout_p3_trans_cm", "p3_trans_cm")
+    ho_status = _pick("holdout_verdict", "holdout_status")
+    if p1_cm is not None:
+        v1 = f"{float(p1_cm):.2f} cm"
+        s1 = f"P3={p3_rot:.2f}°/{p3_t:.1f}cm" if (p3_rot is not None and p3_t is not None) else (str(ho_status) if ho_status else "静态墙隙")
+    elif ho_status is not None:
+        v1 = str(ho_status).upper()
+        s1 = f"门禁通过 {pass_cnt}/{len(gates)}"
+    else:
+        v1 = str(final_acceptance.get("status", "unknown")).upper()
+        s1 = f"必过门禁 {req_pass}/{len(req_gates)} · 总 {pass_cnt}/{len(gates)}"
+
+    # 2. Cross-segment repeatability sigma (or active coverage)
+    rep_t_cm = _pick("cross_segment_trans_std_cm", "repeatability_trans_cm", "t_std_cm")
+    rep_r_deg = _pick("cross_segment_rot_std_deg", "repeatability_rot_deg", "rot_std_deg")
+    spread_dict = _pick("cross_segment_spread")
+    if isinstance(spread_dict, dict):
+        if rep_t_cm is None:
+            for k in ("trans_std_cm", "max_trans_spread_cm"):
+                if spread_dict.get(k) is not None:
+                    rep_t_cm = float(spread_dict[k])
+                    break
+        if rep_t_cm is None:
+            t_m_vals = [
+                float(spread_dict[k])
+                for k in (
+                    "max_translation_spread_m",
+                    "sensor_a_trans_xy_spread_m",
+                    "sensor_b_trans_xy_spread_m",
+                )
+                if spread_dict.get(k) is not None
+            ]
+            if t_m_vals:
+                rep_t_cm = max(t_m_vals) * 100.0
+        if rep_r_deg is None:
+            r_vals = [
+                float(spread_dict[k])
+                for k in (
+                    "rot_std_deg",
+                    "max_rot_spread_deg",
+                    "max_rotation_spread_deg",
+                    "sensor_a_rot_spread_deg",
+                    "sensor_b_rot_spread_deg",
+                )
+                if spread_dict.get(k) is not None
+            ]
+            if r_vals:
+                rep_r_deg = max(r_vals)
+    inc_seg = sum(1 for r in rows if r.get("included_in_joint"))
+    cov = da.get("coverage_ratio_all_segments")
+    if rep_t_cm is not None or rep_r_deg is not None:
+        parts = []
+        if rep_r_deg is not None:
+            parts.append(f"{float(rep_r_deg):.2f}°")
+        if rep_t_cm is not None:
+            parts.append(f"{float(rep_t_cm):.1f} cm")
+        v2 = " / ".join(parts)
+        s2 = f"有效段 {inc_seg}/{len(rows)}" if rows else "跨段离散度 σ"
+    else:
+        v2 = f"{float(cov) * 100:.0f}%" if cov is not None else f"{inc_seg}/{len(rows)}"
+        s2 = f"有效段 {inc_seg}/{len(rows)}（跨段重复性）"
+
+    # 3. Observability / healthy L2L edges
+    h_edges = _pick("healthy_l2l_edges", "l2l_healthy_edges", "healthy_l2l_edge_count")
+    t_edges = _pick("total_l2l_edges", "l2l_total_edges", "l2l_edge_count")
+    if h_edges is not None and t_edges is not None and int(t_edges) > 0:
+        v3 = f"{int(h_edges)} / {int(t_edges)}"
+        s3 = "健康语义 L2L 边（可观测性）"
+    else:
+        v3 = f"{req_pass} / {len(req_gates)}" if req_gates else f"{pass_cnt} / {len(gates)}"
+        s3 = f"必过门禁 · 告警 {sum(1 for g in gates if g.get('status') == 'warning')}"
+
+    # 4. Physical prior deviation (Z spread / Δz / baseline)
+    z_sp = _pick("lidar_z_spread_cm", "z_spread_cm")
+    dz_cm = _pick("delta_z_cm", "imu_z_residual_cm")
+    baselines = (extrinsics_summary or {}).get("baselines") or []
+    if z_sp is not None:
+        v4 = f"{float(z_sp):.2f} cm"
+        s4 = "四角 Z 共面差 (PASS ≤3 / ≤5)"
+    elif dz_cm is not None:
+        v4 = f"{float(dz_cm):+.2f} cm"
+        s4 = "双雷达高度差 Δz（物理先验）"
+    elif baselines:
+        v4 = f"{float(baselines[0]['distance_m']):.3f} m"
+        s4 = f"基线 {baselines[0]['pair']}"
+    else:
+        v4 = "n/a"
+        s4 = "建议补传物理先验"
+
+    return [
+        ("Holdout 对齐 / 结论", v1, s1),
+        ("多段重复性 / 覆盖", v2, s2),
+        ("可观测性 / 门禁", v3, s3),
+        ("物理先验偏差", v4, s4),
+    ]
+
+
+def render_before_after_bev_and_cdf(
+    *,
+    before_xyz: np.ndarray,
+    after_xyz: np.ndarray,
+    out_path: Path,
+    before_label: str = "Before (raw frame)",
+    after_label: str = "After (aligned / leveled)",
+    title: str = "Before vs After Same-Scale Residual Comparison",
+    point_colors: np.ndarray | None = None,
+    residual_label: str = "|Ground Z| vs Z=0 (cm)",
+    z_band_m: float = 0.25,
+    ground_mask: np.ndarray | None = None,
+) -> str | None:
+    """Render side-by-side same-scale Before/After elevation + ground residual CDF."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ok = np.isfinite(before_xyz).all(axis=1) & np.isfinite(after_xyz).all(axis=1)
+    bp = before_xyz[ok]
+    ap = after_xyz[ok]
+    if len(bp) == 0:
+        return None
+    if ground_mask is not None and len(ground_mask) == len(ok):
+        gm = np.asarray(ground_mask, dtype=bool)[ok]
+    else:
+        # Derive shared ground points from the leveled `after` frame, never raw IMU.
+        gm = np.abs(ap[:, 2]) <= z_band_m
+    if int(np.sum(gm)) < 20:
+        gm = np.abs(ap[:, 2] - float(np.median(ap[:, 2]))) <= z_band_m
+
+    cols = (
+        point_colors[ok]
+        if point_colors is not None and len(point_colors) == len(ok)
+        else None
+    )
+    step = max(1, len(bp) // 35000)
+    bp_d = bp[::step]
+    ap_d = ap[::step]
+    c_d = cols[::step] if cols is not None else None
+
+    # Derive shared Y-Z bounds so the actual ground plane is visible in BOTH panels.
+    bg_z = bp[gm, 2]
+    ag_z = ap[gm, 2]
+    z_lo = min(-0.55, float(np.percentile(bg_z, 2)) - 0.25, float(np.percentile(ag_z, 2)) - 0.25)
+    z_hi = max(2.2, float(np.percentile(ap[:, 2], 95)) + 0.25)
+    z_lim = (z_lo, min(z_hi, 4.5))
+    y_lim = (-12.0, 12.0)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.4, 4.9), dpi=150)
+    ax_b, ax_a, ax_cdf = axes
+
+    for ax, pts, lbl in ((ax_b, bp_d, before_label), (ax_a, ap_d, after_label)):
+        m = (
+            (np.abs(pts[:, 1]) <= 12.0)
+            & (pts[:, 2] >= z_lim[0])
+            & (pts[:, 2] <= z_lim[1])
+        )
+        ps = pts[m]
+        if len(ps) > 0:
+            if c_d is not None:
+                ax.scatter(ps[:, 1], ps[:, 2], s=0.9, c=c_d[m], alpha=0.45)
+            else:
+                ax.scatter(ps[:, 1], ps[:, 2], s=0.9, c="#2563eb", alpha=0.35)
+        ax.axhline(0.0, color="#0f172a", lw=1.4, label="Z=0")
+        ax.set_xlim(*y_lim)
+        ax.set_ylim(*z_lim)
+        ax.set_xlabel("Y Forward (m)")
+        ax.set_ylabel("Z Up (m)")
+        ax.set_title(lbl, fontsize=10, weight="bold")
+        ax.grid(True, alpha=0.28)
+        ax.legend(fontsize=7.5, loc="upper right")
+
+    # Compare the EXACT same ground points against Z=0 in both frames.
+    b_res = np.abs(bg_z) * 100.0
+    a_res = np.abs(ag_z) * 100.0
+    x_max = max(25.0, min(150.0, float(np.percentile(np.concatenate([b_res, a_res]), 98)) * 1.05))
+    for vals, color, name in (
+        (b_res, "#dc2626", before_label),
+        (a_res, "#16a34a", after_label),
+    ):
+        if len(vals) == 0:
+            continue
+        sv = np.sort(vals)
+        yy = np.linspace(0.0, 1.0, len(sv))
+        p50 = float(np.percentile(sv, 50))
+        p95 = float(np.percentile(sv, 95))
+        ax_cdf.plot(
+            sv,
+            yy,
+            color=color,
+            lw=2.0,
+            label=f"{name}\np50={p50:.1f} / p95={p95:.1f} cm",
+        )
+    ax_cdf.axhline(0.5, color="#94a3b8", ls=":", lw=0.8)
+    ax_cdf.axhline(0.95, color="#94a3b8", ls="--", lw=0.8)
+    ax_cdf.set_xlim(0.0, x_max)
+    ax_cdf.set_ylim(0.0, 1.02)
+    ax_cdf.set_xlabel(residual_label)
+    ax_cdf.set_ylabel("Cumulative Fraction")
+    ax_cdf.set_title(
+        f"Same-Point Ground Residual CDF (n={int(np.sum(gm)):,})",
+        fontsize=9.8,
+        weight="bold",
+    )
+    ax_cdf.grid(True, alpha=0.28)
+    ax_cdf.legend(fontsize=7.3, loc="lower right")
+
+    fig.suptitle(title, fontsize=11.5, weight="bold")
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
+    fig.savefig(out_path)
+    plt.close(fig)
+    return str(out_path.resolve())
+
+
 def _write_customer_html_report(
     *,
     output_dir: Path,
@@ -423,6 +729,8 @@ def _write_customer_html_report(
     plot_paths: list[str],
     customer_summary_path: Path,
     calibrated_tf_path: Path,
+    precision_kpis: list[tuple[str, str, str]] | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> Path:
     status = str(final_acceptance.get("status", "warning"))
     badge_map = {
@@ -493,23 +801,56 @@ def _write_customer_html_report(
     )
     guide_li = "".join(f"<li>{html.escape(g)}</li>" for g in guidance)
 
+    gate_total = len(final_acceptance.get("gates", []))
+
+    kpis = precision_kpis or _build_precision_kpis(
+        final_acceptance=final_acceptance,
+        extrinsics_summary=extrinsics_summary,
+    )
+    kpi_cards_html = "".join(
+        f"<div class='kpi'><div class='label'>{html.escape(lbl)}</div>"
+        f"<div class='value'>{html.escape(val)}</div>"
+        f"<div class='sub'>{html.escape(sub)}</div></div>"
+        for lbl, val, sub in kpis
+    )
+    prov = provenance or collect_run_provenance()
+    dirty_txt = (
+        "dirty" if prov.get("git_dirty") is True else ("clean" if prov.get("git_dirty") is False else "?")
+    )
+    cfg_hash_txt = f" · cfg={prov['config_hash']}" if prov.get("config_hash") else ""
+    prov_html = (
+        f"<footer class='muted' style='margin-top:8px;text-align:right;font-size:12px;'>"
+        f"溯源：git=<code>{html.escape(str(prov.get('git_sha', 'unknown')))} ({dirty_txt})</code>"
+        f" · time=<code>{html.escape(str(prov.get('generated_at_utc', '')))}</code>{html.escape(cfg_hash_txt)}"
+        f"</footer>"
+    )
+
     html_doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
 <title>LiDAR-IMU 标定验收报告 ({html.escape(module_name)})</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 24px auto; max-width: 1100px; color: #222; line-height: 1.5; padding: 0 16px; }}
-  .banner {{ padding: 16px 20px; border-radius: 8px; background: {bg_color}; color: {fg_color}; border: 1px solid {fg_color}; margin-bottom: 20px; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 24px auto; max-width: 1180px; color: #1e293b; line-height: 1.5; padding: 0 16px; background: #f8fafc; }}
+  .banner {{ padding: 16px 20px; border-radius: 10px; background: {bg_color}; color: {fg_color}; border: 1px solid {fg_color}; margin-bottom: 16px; }}
   .banner h1 {{ margin: 0 0 6px 0; font-size: 22px; }}
-  .card {{ border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 18px; background: #fff; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }}
+  .kpi {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; }}
+  .kpi .label {{ font-size: 12px; color: #64748b; text-transform: uppercase; letter-spacing: 0.03em; }}
+  .kpi .value {{ font-size: 19px; font-weight: 700; margin-top: 4px; color: #0f172a; }}
+  .kpi .sub {{ font-size: 11.5px; color: #64748b; margin-top: 3px; }}
+  .card {{ border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; background: #fff; }}
+  .card h2 {{ margin: 0 0 10px 0; font-size: 17px; }}
   table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
-  th, td {{ border: 1px solid #e2e2e2; padding: 8px 10px; text-align: left; font-size: 13px; }}
-  th {{ background: #f7f7f7; }}
-  code {{ background: #f4f4f4; padding: 2px 5px; border-radius: 4px; font-size: 12px; }}
-  .fig {{ margin: 14px 0; text-align: center; }}
-  .fig img {{ max-width: 100%; border: 1px solid #ddd; border-radius: 6px; }}
-  .muted {{ color: #666; font-size: 13px; }}
+  th, td {{ border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; font-size: 13px; }}
+  th {{ background: #f1f5f9; }}
+  code {{ background: #f1f5f9; padding: 2px 5px; border-radius: 4px; font-size: 12px; }}
+  .fig {{ margin: 14px 0; text-align: center; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; }}
+  .fig h4 {{ margin: 0 0 8px 0; font-size: 13px; color: #334155; text-align: left; }}
+  .fig img {{ max-width: 100%; border-radius: 4px; }}
+  details {{ border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 16px; background: #fff; margin-bottom: 16px; }}
+  details summary {{ cursor: pointer; font-weight: 600; font-size: 15px; color: #334155; }}
+  .muted {{ color: #64748b; font-size: 13px; }}
 </style>
 </head>
 <body>
@@ -518,8 +859,18 @@ def _write_customer_html_report(
     <div>模块：<code>{html.escape(module_name)}</code> &nbsp;|&nbsp; 推荐结论：<code>{html.escape(str(final_acceptance.get('recommendation', '')))}</code></div>
   </div>
 
+  <div class="kpis">
+    {kpi_cards_html}
+  </div>
+
   <div class="card">
-    <h2>1. 标定结果外参摘要</h2>
+    <h2>1. 十秒视觉验收（review_figures/）</h2>
+    <p class="muted">仅包含精选诊断 PNG（无 YAML/CSV 噪声，硬链单源），按「四角几何与地面 → Before/After 残差 CDF → 静态墙厚 → 转弯锐度 → 动态响应」快速判断。</p>
+    {"".join(img_blocks) if img_blocks else "<p class='muted'>本次未生成图片，请查看 review_figures/ 或 diagnostics/ 目录。</p>"}
+  </div>
+
+  <div class="card">
+    <h2>2. 可直接上车外参（calibrated_tf.yaml / extrinsics/）</h2>
     <p class="muted">垂直高度说明：{html.escape(vertical_z_note)}</p>
     <table>
       <thead><tr><th>变换方向</th><th>旋转 XYZ (deg)</th><th>平移 t_LI (m)</th><th>时间同步偏移 τ</th></tr></thead>
@@ -528,34 +879,30 @@ def _write_customer_html_report(
   </div>
 
   <div class="card">
-    <h2>2. 失败/告警原因与继续采集数据建议</h2>
-    <h3>异常/告警说明</h3>
+    <h2>3. 异常原因与下一步建议</h2>
+    <h3>关键发现</h3>
     <ul>{reasons_li}</ul>
     <h3>下一步操作与数据采集建议</h3>
     <ul>{guide_li}</ul>
   </div>
 
-  <div class="card">
-    <h2>3. 质量门禁明细</h2>
+  <details>
+    <summary>展开：质量门禁明细（{gate_total} 项）</summary>
     <table>
       <thead><tr><th>门禁项</th><th>状态</th><th>级别</th><th>实测依据</th></tr></thead>
       <tbody>{"".join(gate_rows_html)}</tbody>
     </table>
-  </div>
+  </details>
 
-  <div class="card">
-    <h2>4. 文件目录说明（客户交付 vs 调试中间结果）</h2>
+  <details>
+    <summary>展开：三层目录结构与工程调试入口（Debug / 3D PCD）</summary>
     <ul>
-      <li><b>客户直接交付结果（当前目录）</b>：<code>calibration_report.html</code>（本报告）、<code>{html.escape(customer_summary_path.name)}</code>（验收单）、<code>{html.escape(calibrated_tf_path.name)}</code>、<code>extrinsics/</code>（可直接上车的外参 YAML）</li>
-      <li><b>详细诊断图表与点云</b>：<code>diagnostics/</code>（含五支柱验证、<code>segment_ledger.csv</code>、<code>*.png</code> 图像及 <code>pointclouds/*.pcd</code> 点云，可用 CloudCompare 查看）</li>
-      <li><b>研发调试与中间产物（隔离目录）</b>：<code>metrics.yaml</code>、<code>train_segments/</code>、<code>holdout_segments/</code>、<code>dual_segments/</code>、<code>runs/</code></li>
+      <li><b>Tier 1 — 用户交付与十秒验收（顶层）</b>：<code>calibration_report.html</code>、<code>{html.escape(customer_summary_path.name)}</code>、<code>{html.escape(calibrated_tf_path.name)}</code>、<code>extrinsics/</code>、<code>review_figures/</code>（仅 PNG，硬链单源）</li>
+      <li><b>Tier 2 — 按需 3D 点云复核</b>：<code>pointclouds/*.pcd</code> 或 <code>diagnostics/holdout_validation/pointclouds/*.pcd</code>（建议用 CloudCompare 抽查）</li>
+      <li><b>Tier 3 — 工程调试与深度指标（隔离）</b>：<code>debug/debug_index.yaml</code>、<code>metrics.yaml</code>、<code>joint_calibration_result.yaml</code>、<code>diagnostics/*.yaml</code>、<code>diagnostics/*.csv</code>、<code>train_segments/</code>、<code>holdout_segments/</code>、<code>dual_segments/</code>、<code>runs/</code></li>
     </ul>
-  </div>
-
-  <div class="card">
-    <h2>5. 可视化诊断图</h2>
-    {"".join(img_blocks) if img_blocks else "<p class='muted'>本次未生成图片，请查看 diagnostics/ 目录。</p>"}
-  </div>
+  </details>
+  {prov_html}
 </body>
 </html>
 """
@@ -585,6 +932,7 @@ def write_lidar2imu_paradigm_outputs(
     joint_plot_summary: dict[str, Any] | None = None,
     holdout_plot_summary: dict[str, Any] | None = None,
     customer_next_action: str = "review_lidar2imu_diagnostics",
+    config_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Emit the repository-wide standardized outputs and acceptance reports."""
     output_dir = Path(output_dir)
@@ -782,6 +1130,72 @@ def write_lidar2imu_paradigm_outputs(
         for p in (extra_visual_artifacts or [])
         if str(p).lower().endswith((".png", ".jpg", ".jpeg", ".svg"))
     ]
+    # Tier 1: PNG-only visual review folder (hard-linked single source).
+    review_figures_dir = output_dir / "review_figures"
+    review_figures_dir.mkdir(parents=True, exist_ok=True)
+    review_dir_resolved = review_figures_dir.resolve()
+    for stale in review_figures_dir.glob("[0-9][0-9]_*"):
+        if stale.is_file() or stale.is_symlink():
+            stale.unlink()
+    review_figure_paths: list[str] = []
+    seen_fig_src: set[Path] = set()
+    for p_str in all_plot_imgs:
+        src = Path(p_str)
+        if not src.is_file():
+            continue
+        src_r = src.resolve()
+        if src_r.parent == review_dir_resolved:
+            continue
+        if src_r in seen_fig_src:
+            continue
+        seen_fig_src.add(src_r)
+        dst = review_figures_dir / f"{len(review_figure_paths) + 1:02d}_{src.name}"
+        _materialize_review_figure(src_r, dst)
+        review_figure_paths.append(str(dst.resolve()))
+    # Tier 3: native debug manifest indexing deep metrics & solver artifacts.
+    debug_dir = output_dir / "debug"
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    prov_cfg: dict[str, Any] = {
+        "module": module_name,
+        "representation": representation,
+        "frames": frames,
+    }
+    if config_summary:
+        prov_cfg["config"] = config_summary
+    provenance = collect_run_provenance(config_summary=prov_cfg)
+    debug_index_path = debug_dir / "debug_index.yaml"
+    debug_index_path.write_text(
+        yaml.safe_dump(
+            _sanitize(
+                {
+                    "schema_version": 1,
+                    "tier": "debug_and_deep_metrics",
+                    "provenance": provenance,
+                    "artifacts": {
+                        "metrics": str(metrics_path.resolve()),
+                        "standardized_data": paradigm_artifacts["standardized_data"],
+                        "data_quality": paradigm_artifacts["data_quality"],
+                        "acceptance_report": acceptance_artifacts["acceptance_report"],
+                        "segment_ledger": ledger_csv_path,
+                        "visualization_index": paradigm_artifacts[
+                            "visualization_index"
+                        ],
+                    },
+                }
+            ),
+            sort_keys=False,
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    precision_kpis = _build_precision_kpis(
+        final_acceptance=final_acceptance,
+        coarse_metrics=coarse_metrics,
+        fine_metrics=fine_metrics,
+        segment_rows=segment_rows,
+        data_accounting=data_accounting,
+        extrinsics_summary=ext_summary,
+    )
     customer_summary_path = output_dir / "customer_summary.yaml"
     customer_report_html_path = _write_customer_html_report(
         output_dir=output_dir,
@@ -791,9 +1205,11 @@ def write_lidar2imu_paradigm_outputs(
         reasons=reasons,
         guidance=guidance,
         vertical_z_note=vertical_z_note,
-        plot_paths=all_plot_imgs,
+        plot_paths=review_figure_paths or all_plot_imgs,
         customer_summary_path=customer_summary_path,
         calibrated_tf_path=calibrated_tf_path,
+        precision_kpis=precision_kpis,
+        provenance=provenance,
     )
     customer_summary = _sanitize(
         {
@@ -802,6 +1218,11 @@ def write_lidar2imu_paradigm_outputs(
             "verdict": verdict_map.get(final_acceptance["status"], "review_required"),
             "release_ready": bool(final_acceptance["release_ready"]),
             "recommendation": final_acceptance["recommendation"],
+            "provenance": provenance,
+            "precision_kpis": [
+                {"label": lbl, "value": val, "detail": sub}
+                for lbl, val, sub in precision_kpis
+            ],
             "customer_report_html": str(customer_report_html_path.resolve()),
             "extrinsics_summary": {
                 **ext_summary,
@@ -836,7 +1257,10 @@ def write_lidar2imu_paradigm_outputs(
                     str(customer_summary_path.resolve()),
                     str(calibrated_tf_path.resolve()),
                     str(ext_dir.resolve()),
+                    str(review_figures_dir.resolve()),
                 ],
+                "review_figures_dir": str(review_figures_dir.resolve()),
+                "review_figures": review_figure_paths,
                 "developer_debug_and_intermediates": [
                     str(diagnostics_dir.resolve()),
                     str(metrics_path.resolve()),
@@ -863,6 +1287,10 @@ def write_lidar2imu_paradigm_outputs(
         "metrics": str(metrics_path.resolve()),
         "customer_summary": str(customer_summary_path.resolve()),
         "customer_report_html": str(customer_report_html_path.resolve()),
+        "review_figures_dir": str(review_figures_dir.resolve()),
+        "review_figures": review_figure_paths,
+        "debug_index": str(debug_index_path.resolve()),
+        "provenance": provenance,
         "extrinsics": ext_paths,
         "segment_ledger_csv": ledger_csv_path,
         "final_acceptance": final_acceptance,

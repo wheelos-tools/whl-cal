@@ -858,8 +858,18 @@ def _add_calibrate_segmented(subparsers) -> None:
 
 
 def _calibrate_dual_joint(args: argparse.Namespace) -> None:
+    if args.per_segment_time_offset and args.shared_dual_tau:
+        raise ValueError(
+            "--per-segment-time-offset cannot be combined with --shared-dual-tau"
+        )
     cfg = JointCalibrationConfig(
         z_cm_prior_m=args.z_cm_prior_m,
+        imu_height_m=args.imu_height_m,
+        shared_dual_tau=args.shared_dual_tau,
+        dual_tau_diff_sigma_s=args.dual_tau_diff_sigma_s,
+        external_l2l_yaml=args.external_l2l_yaml,
+        external_l2l_rot_sigma_deg=args.external_l2l_rot_sigma_deg,
+        external_l2l_trans_sigma_m=args.external_l2l_trans_sigma_m,
         max_static_windows=args.max_static_windows,
         max_turn_windows=args.max_turn_windows,
     )
@@ -1006,18 +1016,54 @@ def _calibrate_dual_joint(args: argparse.Namespace) -> None:
                 "Provide either (--dataset-a --run-dir-a --dataset-b --run-dir-b), "
                 "--segment, or (--input-a --input-b)"
             )
-        run_joint_dual_calibration(
-            dataset_a=args.dataset_a,
-            run_dir_a=args.run_dir_a,
-            dataset_b=args.dataset_b,
-            run_dir_b=args.run_dir_b,
-            output_dir=args.output_dir,
-            label_a=args.label_a,
-            label_b=args.label_b,
-            mode=args.mode,
-            config=cfg,
-            save_l2l_feature_debug=args.save_l2l_feature_debug,
-        )
+        if args.solver_mode == "preint":
+            ho_spec = None
+            if args.holdout_segment:
+                hp = [p.strip() for p in args.holdout_segment.split(",")]
+                if len(hp) != 4:
+                    raise ValueError(
+                        "--holdout-segment expects "
+                        "DATASET_A,RUN_DIR_A,DATASET_B,RUN_DIR_B"
+                    )
+                ho_spec = DualSegmentSpec(
+                    segment_id="holdout",
+                    dataset_a=Path(hp[0]),
+                    run_dir_a=Path(hp[1]),
+                    dataset_b=Path(hp[2]),
+                    run_dir_b=Path(hp[3]),
+                )
+            run_joint_dual_calibration_segmented(
+                output_dir=args.output_dir,
+                segments=[
+                    DualSegmentSpec(
+                        segment_id="session_00",
+                        dataset_a=args.dataset_a,
+                        run_dir_a=args.run_dir_a,
+                        dataset_b=args.dataset_b,
+                        run_dir_b=args.run_dir_b,
+                    )
+                ],
+                label_a=args.label_a,
+                label_b=args.label_b,
+                mode=args.mode,
+                config=cfg,
+                solver_mode="preint",
+                share_time_offset=not args.per_segment_time_offset,
+                holdout_segment=ho_spec,
+            )
+        else:
+            run_joint_dual_calibration(
+                dataset_a=args.dataset_a,
+                run_dir_a=args.run_dir_a,
+                dataset_b=args.dataset_b,
+                run_dir_b=args.run_dir_b,
+                output_dir=args.output_dir,
+                label_a=args.label_a,
+                label_b=args.label_b,
+                mode=args.mode,
+                config=cfg,
+                save_l2l_feature_debug=args.save_l2l_feature_debug,
+            )
     print(args.output_dir / "calibration_report.html")
     print(args.output_dir / "customer_summary.yaml")
     print(args.output_dir / "joint_calibration_result.yaml")
@@ -1117,6 +1163,20 @@ def _add_calibrate_dual_joint(subparsers) -> None:
         default="v2",
     )
     parser.add_argument("--z-cm-prior-m", type=float)
+    parser.add_argument(
+        "--imu-height-m",
+        type=float,
+        help="Measured vertical height of imu_link origin above flat ground (m)",
+    )
+    parser.add_argument(
+        "--shared-dual-tau",
+        action="store_true",
+        help="Constrain tau_A = tau_B for hardware-synchronized dual LiDARs",
+    )
+    parser.add_argument("--dual-tau-diff-sigma-s", type=float, default=0.0002)
+    parser.add_argument("--external-l2l-yaml", type=Path)
+    parser.add_argument("--external-l2l-rot-sigma-deg", type=float, default=0.25)
+    parser.add_argument("--external-l2l-trans-sigma-m", type=float, default=0.03)
     parser.add_argument("--max-static-windows", type=int, default=5)
     parser.add_argument("--max-turn-windows", type=int, default=4)
     parser.add_argument(

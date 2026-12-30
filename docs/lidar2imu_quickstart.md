@@ -47,6 +47,41 @@ cmake --build third_party/gril_native/build
 ctest --test-dir third_party/gril_native/build --output-on-failure
 ```
 
+For a local ABI-compatible build, use pinned Eigen `3.3.7` and Ceres `2.0.0`
+under user-owned cache directories. Compile Ceres with the same Eigen alignment
+as the native targets:
+
+```bash
+cmake -S /path/to/eigen-3.3.7 -B /tmp/eigen-3.3.7-build \
+  -DBUILD_TESTING=OFF -DEIGEN_BUILD_PKGCONFIG=OFF \
+  -DCMAKE_INSTALL_PREFIX=$HOME/.cache/gril/eigen-prefix
+cmake --build /tmp/eigen-3.3.7-build --target install
+
+cmake -S /path/to/ceres-solver-2.0.0 -B /tmp/ceres-2.0.0-build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=$HOME/.cache/gril/ceres-prefix \
+  -DEigen3_DIR=$HOME/.cache/gril/eigen-prefix/share/eigen3/cmake \
+  -DCMAKE_CXX_FLAGS="-DEIGEN_MAX_ALIGN_BYTES=32 -fPIC" \
+  -DMINIGLOG=ON -DGFLAGS=OFF -DSUITESPARSE=OFF -DCXSPARSE=OFF \
+  -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF
+cmake --build /tmp/ceres-2.0.0-build -j2
+cmake --install /tmp/ceres-2.0.0-build
+
+cmake -S third_party/gril_native -B third_party/gril_native/build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DPCL_DIR=/usr/lib/x86_64-linux-gnu/cmake/pcl \
+  -DGRIL_PINNED_EIGEN_INCLUDE_DIR=$HOME/.cache/gril/eigen-prefix/include/eigen3 \
+  -DCeres_DIR=$HOME/.cache/gril/ceres-prefix/lib/cmake/Ceres
+cmake --build third_party/gril_native/build \
+  --target gril_native_full_frontend_exec gril_native_batch gril_native_multi_batch -j2
+ctest --test-dir third_party/gril_native/build --output-on-failure
+```
+
+The native source is C++14. The complete frontend must not use C++17-only
+`std::clamp`; the maintained implementation uses `std::min/max` with the same
+bounded dt behavior. The Eigen/Ceres alignment flags are required to avoid
+mixed Eigen allocation/free ABI in local builds.
+
 If the host Eigen version is not 3.3.7, provide the reviewed headers:
 
 ```bash
@@ -405,6 +440,52 @@ hardware scan-jitter tolerance, `3–10 s` static-anchor extraction, and
 `--solver-mode gril` (`v2` 4-channel semantic L2L + anisotropic L2I graph,
 lowest static/loop residual on dual rigs), while `--solver-mode preint` runs
 global multi-segment SE(3) IMU preintegration coupled with healthy L2L edges.
+
+#### Opt-in convergence controls and `preint_joint` contract fixes
+
+Optional convergence controls on `calibrate-dual-joint` preserve baseline
+defaults when omitted: `--shared-dual-tau` (hard-locks `tau_A == tau_B` in
+`v1`, `v2`, `v3`, and `preint_joint`; incompatible with
+`--per-segment-time-offset`), `--imu-height-m` (derives `z_cm_prior_m` from
+static/ground LiDAR heights and persists `imu_height_anchored: true` and
+`imu_height_m` into final exported `extrinsics/imu_*.yaml` so
+`calibrate-imu2base` does not double-shift Z), and `--external-l2l-yaml`
+(validates file existence and `parent_frame`/`child_frame` direction, inverting
+reversed pairs and rejecting mismatches).
+
+Key `preint_joint` and shared registration fixes:
+- Single-session `calibrate-dual-joint --dataset-a/--run-dir-a/--dataset-b/--run-dir-b --solver-mode preint`
+  routes through `run_joint_dual_calibration_segmented(..., solver_mode="preint")`
+  instead of silently falling back to `v2`.
+- `PreintCalibConfig` validates `share_cross_sensor_tau=True` requires
+  `share_time_offset=True` and exposes `gravity_sigma_deg` (forwarded from
+  `JointCalibrationConfig.gravity_sigma_deg` so `preint_joint` and `gril_v2`
+  share consistent gravity weighting).
+- `preint_joint` reports `external_l2l_error` and `z_cm_prior_m` in
+  `joint_calibration_result.yaml` and preserves height-anchoring metadata in
+  the final `extrinsics/` YAMLs.
+- `screen_joint_calibration_windows` tightens moving gravity candidates to
+  `acc_norm < 0.12 m/s²` and filters windows with elevated horizontal
+  acceleration variance (`xy_std > max(0.12, ref_xy_std * 1.5)`).
+- `lidar2lidar/semantic_registration.py` scales fine-stage `pole`
+  (`max_corr * 1.35`, plus radial `line_distance_m <= max_corr` when
+  `max_corr <= 0.30`) and `intensity` (`max_corr * 1.25`) correspondence gates
+  instead of keeping stale `0.45 m` / `0.35 m` floors.
+- `calibrate-dual-segments` disambiguates multi-segment canonical IDs with
+  parent path context (`_canonical_segment_ids`), indexes strictly by unique
+  segment ID (never `frame_id`/`lidar_topic`), and rejects duplicate paths.
+- `_is_semantic_l2l_weak_support` preserves full weight on well-conditioned
+  intensity-backed edges (`facade + pole + intensity >= 35`, `intensity >= 20`,
+  and `condition_number_6d <= 5000`) when tightened fine-stage `pole` gating
+  leaves fewer than 12 pole matches.
+
+Caution on `--shared-dual-tau`: hardware-synchronized corner LiDARs can still
+exhibit a systematic per-sensor offset in `GRIL_batch_trace_v1.txt` when
+`cut_frame_num=3` (`equal_time` sub-scans) anchors odometry poses differently
+across opposite-facing sensors (for example, Zhongji `LF - RB = +16.44 ± 0.69 ms`
+across 5/5 segments despite `37 μs` hardware sync). Verify `tau_A - tau_B`
+across multiple segments before enabling `--shared-dual-tau`; do not write a
+frontend sub-scan offset into runtime hardware-sync drivers.
 
 ### Unified segmented single-LiDAR calibration (`prepare-segments` & `calibrate-segmented`)
 

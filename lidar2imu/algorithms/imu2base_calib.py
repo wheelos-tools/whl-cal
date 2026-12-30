@@ -52,6 +52,7 @@ class Imu2BaseConfig:
     ground_normal_imu: tuple[float, float, float] | None = None
     ground_offset_d: float | None = None
     static_pcd_path: Path | None = None
+    sensor_pcds: dict[str, Path] | None = None
     l2l_dir: Path | None = None
     l2c_yamls: tuple[Path, ...] = ()
     cache_dir_a: Path | None = None
@@ -1024,8 +1025,10 @@ def _write_imu2base_html(report: dict[str, Any], output_dir: Path) -> Path:
         for k, v in report["gates"].items()
     ]
     g_tbl = _render_html_table(["检查项", "状态", "实测值", "门限", "说明"], gates_rows)
+    import os
+
     imgs = "".join(
-        f'<div><img src="{Path(p).name}" '
+        f'<div><img src="{html.escape(os.path.relpath(p, diag_dir))}" '
         'style="max-width:100%;margin-top:12px;"/></div>'
         for p in report.get("diagnostics", {}).values()
         if isinstance(p, str) and p.endswith(".png") and Path(p).is_file()
@@ -1122,152 +1125,11 @@ def _build_t_b_i(
     return np.linalg.inv(T_I_B), T_I_B, xy_prov
 
 
-def _render_imu2base_figure(
-    *,
-    T_B_I: np.ndarray,
-    base_lidars: dict[str, np.ndarray],
-    rect_info: dict[str, Any],
-    motion_info: dict[str, Any],
-    heading_audit: dict[str, Any],
-    yaw_source: str,
-    output_dir: Path,
-) -> str | None:
-    try:
-        import matplotlib
+def _render_imu2base_figure(**kwargs: Any) -> str | None:
+    """Thin wrapper delegating to the shared 2x3 rig review board."""
+    from lidar2imu.evaluation.rig_review import render_rig_review_board
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
-        return None
-
-    diag_dir = output_dir / "diagnostics"
-    diag_dir.mkdir(parents=True, exist_ok=True)
-    fig, (ax_geom, ax_chk) = plt.subplots(1, 2, figsize=(13.5, 5.6), dpi=150)
-
-    xs = [float(T[0, 3]) for T in base_lidars.values()]
-    ys = [float(T[1, 3]) for T in base_lidars.values()]
-    if len(base_lidars) >= 3:
-        pts = np.array([[float(T[0, 3]), float(T[1, 3])] for T in base_lidars.values()])
-        ctr = pts.mean(axis=0)
-        ord_i = np.argsort(np.arctan2(pts[:, 1] - ctr[1], pts[:, 0] - ctr[0]))
-        poly = np.vstack([pts[ord_i], pts[ord_i[0]]])
-        ax_geom.plot(poly[:, 0], poly[:, 1], "--", color="#666666", lw=1.2)
-
-    ax_geom.scatter([0.0], [0.0], c="#1f77b4", marker="+", s=180, lw=2.2, zorder=5)
-    ax_geom.annotate(
-        "base_link (0,0)",
-        (0.0, 0.0),
-        xytext=(0.35, -0.55),
-        fontsize=8,
-        color="#1f77b4",
-    )
-    ax_geom.arrow(
-        0.0,
-        0.0,
-        0.0,
-        3.2,
-        head_width=0.22,
-        color="#1f77b4",
-        length_includes_head=True,
-        label=f"base_link +Y ({yaw_source})",
-    )
-    ix, iy = float(T_B_I[0, 3]), float(T_B_I[1, 3])
-    ax_geom.scatter([ix], [iy], c="#d95f02", marker="*", s=190, zorder=6, label="IMU")
-    ax_geom.arrow(
-        ix,
-        iy,
-        2.5 * float(T_B_I[0, 1]),
-        2.5 * float(T_B_I[1, 1]),
-        head_width=0.18,
-        color="#d95f02",
-        length_includes_head=True,
-        label="IMU +Y",
-    )
-    for cname, T_l in base_lidars.items():
-        px, py = float(T_l[0, 3]), float(T_l[1, 3])
-        ax_geom.scatter([px], [py], c="#1b9e77", s=70, zorder=4)
-        is_left = px < 0.0
-        ax_geom.text(
-            px + (-0.25 if is_left else 0.25),
-            py + (0.25 if py >= 0 else -0.35),
-            f"{cname}\n({px:+.2f},{py:+.2f})",
-            fontsize=7.2,
-            ha="right" if is_left else "left",
-            va="bottom" if py >= 0 else "top",
-        )
-    ax_geom.set_xlim(min(xs + [ix, -1.5]) - 3.6, max(xs + [ix, 1.5]) + 3.6)
-    ax_geom.set_ylim(min(ys + [-7.0]) - 2.8, max(ys + [7.0]) + 2.4)
-    ax_geom.set_aspect("equal")
-    sub = ""
-    if "motion_minus_rect_imu_free_deg" in motion_info:
-        sub = f"\nMotion - Rect = {motion_info['motion_minus_rect_imu_free_deg']:+.3f}°"
-    ax_geom.set_title(f"base_link (RFU) Vehicle Geometry{sub}", fontsize=10)
-    ax_geom.set_xlabel("base_link +X Right (m)")
-    ax_geom.set_ylabel("base_link +Y Forward (m)")
-    ax_geom.legend(fontsize=7.5, loc="lower center", ncol=3)
-    ax_geom.grid(True, alpha=0.3)
-
-    # Right panel: angle verification summary bars
-    labels: list[str] = []
-    values: list[float] = []
-    colors: list[str] = []
-    if heading_audit.get("fwd_heading_minus_cog_deg") is not None:
-        labels.append("gnss hdg-COG\n(FWD)")
-        values.append(float(heading_audit["fwd_heading_minus_cog_deg"]))
-        colors.append("#386cb0")
-    if heading_audit.get("rev_heading_minus_cog_deg") is not None:
-        labels.append("gnss hdg-COG\n(REV)")
-        values.append(float(heading_audit["rev_heading_minus_cog_deg"]))
-        colors.append("#4eb3d3")
-    if motion_info.get("motion_yaw_in_imu_deg") is not None:
-        labels.append("motion yaw\n(in IMU)")
-        values.append(float(motion_info["motion_yaw_in_imu_deg"]))
-        colors.append("#1b9e77")
-    if rect_info.get("rect_yaw_in_imu_deg") is not None:
-        labels.append("rect yaw\n(in IMU)")
-        values.append(float(rect_info["rect_yaw_in_imu_deg"]))
-        colors.append("#d95f02")
-    if motion_info.get("motion_minus_rect_imu_free_deg") is not None:
-        labels.append("motion - rect\n(no IMU)")
-        values.append(float(motion_info["motion_minus_rect_imu_free_deg"]))
-        colors.append("#e7298a")
-
-    if values:
-        xp = np.arange(len(labels))
-        ax_chk.bar(xp, values, color=colors, width=0.58)
-        ax_chk.axhline(0.0, color="#333333", lw=0.8)
-        ax_chk.axhline(0.3, color="#888888", ls="--", lw=0.8, label="±0.3° target")
-        ax_chk.axhline(-0.3, color="#888888", ls="--", lw=0.8)
-        v_max = max(abs(v) for v in values)
-        pad = max(0.06, 0.08 * v_max)
-        ax_chk.set_ylim(
-            min(values + [-0.35]) - 0.25 * max(v_max, 0.5),
-            max(values + [0.35]) + 0.25 * max(v_max, 0.5),
-        )
-        for i, v in enumerate(values):
-            ax_chk.text(
-                i,
-                v + (pad if v >= 0 else -pad),
-                f"{v:+.3f}°",
-                ha="center",
-                va="bottom" if v >= 0 else "top",
-                fontsize=8,
-            )
-        ax_chk.set_xticks(xp)
-        ax_chk.set_xticklabels(labels, fontsize=8)
-        ax_chk.set_ylabel("Angle (deg, +CCW)")
-        ax_chk.set_title("Heading / Motion / Rectangle Cross-Checks", fontsize=10)
-        ax_chk.legend(fontsize=8)
-        ax_chk.grid(True, axis="y", alpha=0.3)
-    else:
-        ax_chk.text(0.5, 0.5, "No straight/heading checks available", ha="center")
-        ax_chk.axis("off")
-
-    fig.tight_layout()
-    out_p = diag_dir / "imu2base_review.png"
-    fig.savefig(out_p)
-    plt.close(fig)
-    return str(out_p.resolve())
+    return render_rig_review_board(**kwargs)
 
 
 def calibrate_imu2base(
@@ -1463,7 +1325,34 @@ def calibrate_imu2base(
         motion_info=motion_info,
         heading_audit=heading_audit,
     )
-    fig_path = _render_imu2base_figure(
+    cloud_base_xyz: np.ndarray | None = None
+    cloud_raw_imu_xyz: np.ndarray | None = None
+    cloud_rgb: np.ndarray | None = None
+    sensor_clouds_base: dict[str, np.ndarray] = {}
+    if cfg.sensor_pcds:
+        for sname, spath in sorted(cfg.sensor_pcds.items()):
+            sp = Path(spath)
+            if sp.is_file() and sname in base_lidars:
+                pts_s, _ = _load_binary_pcd_xyz_rgb(sp)
+                if len(pts_s) > 0:
+                    T_bl = base_lidars[sname]
+                    sensor_clouds_base[sname] = pts_s @ T_bl[:3, :3].T + T_bl[:3, 3]
+    if cfg.static_pcd_path is not None and cfg.static_pcd_path.is_file():
+        pts_i, rgb_i = _load_binary_pcd_xyz_rgb(cfg.static_pcd_path)
+        if len(pts_i) > 0:
+            cloud_raw_imu_xyz = pts_i
+            pts_i_shifted = pts_i + shift_vec
+            cloud_base_xyz = pts_i_shifted @ T_B_I[:3, :3].T + T_B_I[:3, 3]
+            cloud_rgb = rgb_i
+
+    from lidar2imu.evaluation.paradigm import (
+        _materialize_review_figure,
+        collect_run_provenance,
+        render_before_after_bev_and_cdf,
+    )
+    from lidar2imu.evaluation.rig_review import render_rig_review_board
+
+    fig_path = render_rig_review_board(
         T_B_I=T_B_I,
         base_lidars=base_lidars,
         rect_info=rect_info,
@@ -1471,10 +1360,31 @@ def calibrate_imu2base(
         heading_audit=heading_audit,
         yaw_source=chosen_yaw_source,
         output_dir=output_dir,
+        static_cloud_base_xyz=cloud_base_xyz,
+        static_cloud_rgb=cloud_rgb,
+        sensor_clouds_base=sensor_clouds_base or None,
+        z_spread_cm=z_spread_cm,
+        ground_depth_shift_m=dz_shift,
     )
     diag_map: dict[str, str] = {}
     if fig_path:
         diag_map["review_plot"] = fig_path
+    if cloud_raw_imu_xyz is not None and cloud_base_xyz is not None:
+        ba_diag = output_dir / "diagnostics" / "imu2base_before_after_cdf.png"
+        ba_path = render_before_after_bev_and_cdf(
+            before_xyz=cloud_raw_imu_xyz,
+            after_xyz=cloud_base_xyz,
+            out_path=ba_diag,
+            before_label="Before (raw IMU frame)",
+            after_label="After (leveled base_link)",
+            title="base_link → imu: Before vs After Ground Alignment & Residual CDF",
+            ground_mask=np.abs(cloud_base_xyz[:, 2]) <= 0.25,
+        )
+        if ba_path:
+            _materialize_review_figure(
+                ba_diag, output_dir / "review_figures" / "imu2base_before_after_cdf.png"
+            )
+            diag_map["before_after_cdf_plot"] = ba_path
 
     cloud_z_stats: dict[str, float] = {}
     if cfg.static_pcd_path is not None and cfg.static_pcd_path.is_file():
@@ -1519,6 +1429,14 @@ def calibrate_imu2base(
         "schema_version": 1,
         "module": "lidar2imu_imu2base_calib",
         "verdict": verdict,
+        "provenance": collect_run_provenance(
+            config_summary={
+                "imu_height_m": float(cfg.imu_height_m),
+                "yaw_source": chosen_yaw_source,
+                "base_frame": cfg.base_frame,
+                "imu_frame": imu_frame,
+            }
+        ),
         "base_frame": cfg.base_frame,
         "imu_frame": imu_frame,
         "imu_height_m": float(cfg.imu_height_m),
@@ -1566,6 +1484,19 @@ def calibrate_imu2base(
     report["diagnostics"]["review_html"] = str(html_p.resolve())
     rep_path = output_dir / "imu2base_report.yaml"
     rep_path.write_text(yaml.safe_dump(report, sort_keys=False))
+    dbg_dir = output_dir / "debug"
+    dbg_dir.mkdir(parents=True, exist_ok=True)
+    (dbg_dir / "debug_index.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "tier": "debug_and_deep_metrics",
+                "provenance": report["provenance"],
+                "artifacts": {"imu2base_report": str(rep_path.resolve())},
+            },
+            sort_keys=False,
+        )
+    )
 
     md = [
         "# `imu2baselink` 独立标定与验收报告 (RFU)",

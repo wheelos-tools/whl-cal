@@ -578,15 +578,64 @@ def _extract_segment_signals_from_records(
     }
 
 
+def _canonical_segment_id(dataset_path: Path) -> str:
+    path = Path(dataset_path)
+    if path.is_file():
+        if path.name == "dataset.yaml":
+            return path.parent.name
+        return path.stem
+    return path.name
+
+
+def _canonical_segment_ids(dataset_paths: list[Path]) -> list[str]:
+    """Derive collision-free segment IDs for canonical dataset inputs."""
+    resolved = [Path(p) for p in dataset_paths]
+    bases = [_canonical_segment_id(p) for p in resolved]
+    # Collect parent chains for disambiguation (excluding dataset.yaml filename).
+    chains: list[list[str]] = []
+    for p in resolved:
+        base_dir = p.parent if p.is_file() and p.name == "dataset.yaml" else p
+        parts = [part for part in base_dir.parts if part not in {"", "/", "\\"}]
+        chains.append(parts)
+
+    ids = list(bases)
+    depth = 1
+    while len(set(ids)) < len(ids):
+        counts: dict[str, int] = {}
+        for sid in ids:
+            counts[sid] = counts.get(sid, 0) + 1
+        progressed = False
+        for idx, sid in enumerate(ids):
+            if counts[sid] <= 1:
+                continue
+            parts = chains[idx]
+            if depth < len(parts):
+                ids[idx] = "_".join(parts[-(depth + 1) :])
+                progressed = True
+        if not progressed:
+            # Identical paths: disambiguate only after raising in caller if needed.
+            seen: dict[str, int] = {}
+            for idx, sid in enumerate(ids):
+                c = seen.get(sid, 0)
+                seen[sid] = c + 1
+                if c > 0:
+                    ids[idx] = f"{sid}_{c}"
+            break
+        depth += 1
+    return ids
+
+
 def _extract_segment_signals_from_canonical(
     dataset_path: Path,
+    *,
+    segment_id: str | None = None,
 ) -> dict[str, Any]:
     ds = load_dataset(dataset_path)
     scan_t = ds.lidar.scan_timestamps_ns.astype(np.float64) * 1e-9
     gaps = np.diff(scan_t) if len(scan_t) > 1 else np.zeros(1)
     s0, e0 = int(ds.lidar.scan_offsets[0]), int(ds.lidar.scan_offsets[1])
     xyz0 = ds.lidar.xyz[s0:e0].astype(np.float64)
-    seg_id = dataset_path.stem if dataset_path.is_file() else dataset_path.name
+    seg_id = segment_id or _canonical_segment_id(dataset_path)
     backward = int(np.count_nonzero(gaps <= 0.0)) if len(scan_t) > 1 else 0
     return {
         "segment_id": seg_id,
@@ -1864,14 +1913,16 @@ def screen_segments(
         kind, items = _discover_inputs(inputs, Path(tmp_root))
         if not items:
             raise FileNotFoundError("No segments found in inputs")
-        raw_segments = [
-            (
-                _extract_segment_signals_from_canonical(item)
-                if kind == "canonical"
-                else _extract_segment_signals_cached(item, cfg, cache_dir)
-            )
-            for item in items
-        ]
+        if kind == "canonical":
+            canon_ids = _canonical_segment_ids(items)
+            raw_segments = [
+                _extract_segment_signals_from_canonical(item, segment_id=cid)
+                for item, cid in zip(items, canon_ids)
+            ]
+        else:
+            raw_segments = [
+                _extract_segment_signals_cached(item, cfg, cache_dir) for item in items
+            ]
 
         # Estimate global stationary gravity only from truly quiet intervals
         stat_gravs: list[np.ndarray] = []

@@ -338,6 +338,238 @@ class SegmentedWorkflowTest(unittest.TestCase):
             last_xy = report["incremental_progression"][-1]["xy_normalized_min_eig"]
             self.assertGreaterEqual(last_xy, first_xy)
 
+    def test_dual_canonical_partition_keeps_lf_and_rb_routes_separate(self) -> None:
+        from lidar2imu.algorithms.segmented_calib import SegmentedCalibrationConfig
+        from lidar2imu.algorithms.segmented_dual_calib import (
+            SegmentedDualCalibrationConfig,
+            _collect_sensor_segments,
+            _partition_canonical_dual_inputs,
+        )
+        from lidar2imu.evaluation.segment_diagnostics import _canonical_segment_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            topic_a = "/apollo/sensor/vanjeelidar/left_front/PointCloud2"
+            topic_b = "/apollo/sensor/vanjeelidar/right_back/PointCloud2"
+
+            def write_sensor_segment(name: str, topic: str, frame: str) -> Path:
+                ds = CanonicalDataset(
+                    source_type="synthetic",
+                    source_files=(f"{name}.record.00000",),
+                    lidar_topic=topic,
+                    imu_topic="/apollo/sensor/gnss/corrected_imu",
+                    lidar=LidarBatch(
+                        frame_id=frame,
+                        scan_timestamps_ns=np.array([1_000_000_000, 1_000_100_000]),
+                        scan_offsets=np.array([0, 2, 4]),
+                        xyz=np.zeros((4, 3), dtype=np.float32),
+                        intensity=np.ones(4, dtype=np.float32),
+                        ring=np.array([0, 1, 0, 1], dtype=np.uint16),
+                        point_time_s=np.array(
+                            [0.01, 0.02, 0.01, 0.02], dtype=np.float32
+                        ),
+                    ),
+                    imu=ImuBatch(
+                        frame_id="imu",
+                        timestamps_ns=np.array([999_000_000, 1_000_000_000]),
+                        angular_velocity=np.zeros((2, 3)),
+                        linear_acceleration=np.zeros((2, 3)),
+                    ),
+                )
+                return write_dataset(ds, root / name)
+
+            lf_dir = write_sensor_segment("lf_segment", topic_a, "left_front")
+            rb_dir = write_sensor_segment("rb_segment", topic_b, "right_back")
+            cfg = SegmentedDualCalibrationConfig(
+                lidar_a_topic=topic_a,
+                lidar_b_topic=topic_b,
+            )
+            (
+                inputs_a,
+                inputs_b,
+                canon_a,
+                canon_b,
+            ) = _partition_canonical_dual_inputs([lf_dir, rb_dir], cfg)
+
+            self.assertEqual(inputs_a, [lf_dir])
+            self.assertEqual(inputs_b, [rb_dir])
+            self.assertEqual(canon_a["lf_segment"], lf_dir)
+            self.assertEqual(canon_b["rb_segment"], rb_dir)
+            self.assertNotIn("rb_segment", canon_a)
+            self.assertNotIn("lf_segment", canon_b)
+            self.assertEqual(
+                _canonical_segment_id(lf_dir),
+                "lf_segment",
+            )
+
+            screen_report = {
+                "segments": [
+                    {
+                        "segment_id": "lf_segment",
+                        "usable_for_calibration": True,
+                        "classification": "TURN_BIDIR",
+                        "clock_and_contract": {"imu_topic": "/imu"},
+                        "lidar_info": {"sample": {"frame_id": "left_front"}},
+                    }
+                ]
+            }
+            bundle_result = {
+                "lidar_frame": "left_front",
+                "imu_frame": "imu",
+                "bg_sample": None,
+                "static_anchor": None,
+                "dyn_state": None,
+            }
+            bundle_loader = (
+                "lidar2imu.algorithms.segmented_dual_calib."
+                "_load_or_build_segment_bundle"
+            )
+            with patch(
+                bundle_loader,
+                return_value=bundle_result,
+            ) as loader:
+                _collect_sensor_segments(
+                    screen_report,
+                    by_id={},
+                    by_files={},
+                    canon_by_id=canon_a,
+                    kind="canonical",
+                    lidar_topic=topic_a,
+                    imu_topic_override="/imu",
+                    cfg_single=SegmentedCalibrationConfig(),
+                    cache_dir=root / "cache_a",
+                )
+                self.assertEqual(loader.call_args.kwargs["canonical_path"], lf_dir)
+
+            screen_report["segments"][0]["segment_id"] = "rb_segment"
+            screen_report["segments"][0]["lidar_info"]["sample"][
+                "frame_id"
+            ] = "right_back"
+            bundle_result["lidar_frame"] = "right_back"
+            with patch(
+                bundle_loader,
+                return_value=bundle_result,
+            ) as loader:
+                _collect_sensor_segments(
+                    screen_report,
+                    by_id={},
+                    by_files={},
+                    canon_by_id=canon_b,
+                    kind="canonical",
+                    lidar_topic=topic_b,
+                    imu_topic_override="/imu",
+                    cfg_single=SegmentedCalibrationConfig(),
+                    cache_dir=root / "cache_b",
+                )
+                self.assertEqual(loader.call_args.kwargs["canonical_path"], rb_dir)
+
+    def test_dual_canonical_partition_handles_multi_segment_same_leaf_name(
+        self,
+    ) -> None:
+        from lidar2imu.algorithms.segmented_calib import SegmentedCalibrationConfig
+        from lidar2imu.algorithms.segmented_dual_calib import (
+            SegmentedDualCalibrationConfig,
+            _collect_sensor_segments,
+            _partition_canonical_dual_inputs,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            topic_a = "/apollo/sensor/vanjeelidar/left_front/PointCloud2"
+            topic_b = "/apollo/sensor/vanjeelidar/right_back/PointCloud2"
+
+            def write_seg(parent: str, leaf: str, topic: str, frame: str, t0: float):
+                t_imu = np.arange(0.0, 5.005, 0.01, dtype=np.float64)
+                t_scans = np.arange(0.1, 4.9, 0.1, dtype=np.float64)
+                gx, gy = np.meshgrid(
+                    np.linspace(-10.0, 10.0, 10), np.linspace(3.0, 14.0, 8)
+                )
+                gnd = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, -1.0)])
+                wy, wz_p = np.meshgrid(
+                    np.linspace(-6.0, 10.0, 12), np.linspace(0.0, 2.5, 6)
+                )
+                wall1 = np.column_stack(
+                    [np.full(wy.size, 8.0), wy.ravel(), wz_p.ravel()]
+                )
+                wall2 = np.column_stack(
+                    [wy.ravel(), np.full(wy.size, 8.0), wz_p.ravel()]
+                )
+                pts = np.vstack([gnd, wall1, wall2]).astype(np.float32)
+                xyz = np.tile(pts, (len(t_scans), 1))
+                offs = np.arange(0, (len(t_scans) + 1) * len(pts), len(pts))
+                ds = CanonicalDataset(
+                    source_type="synthetic",
+                    source_files=(f"{parent}_{leaf}.record.00000",),
+                    lidar_topic=topic,
+                    imu_topic="/apollo/sensor/gnss/corrected_imu",
+                    lidar=LidarBatch(
+                        frame_id=frame,
+                        scan_timestamps_ns=np.round((t0 + t_scans) * 1e9).astype(
+                            np.int64
+                        ),
+                        scan_offsets=offs.astype(np.int64),
+                        xyz=xyz,
+                        intensity=np.ones(len(xyz), dtype=np.float32),
+                        ring=np.arange(len(xyz), dtype=np.uint16) % 16,
+                        point_time_s=np.full(len(xyz), 0.05, dtype=np.float32),
+                    ),
+                    imu=ImuBatch(
+                        frame_id="imu",
+                        timestamps_ns=np.round((t0 + t_imu) * 1e9).astype(np.int64),
+                        angular_velocity=np.zeros((len(t_imu), 3)),
+                        linear_acceleration=np.tile(
+                            np.array([0.0, 0.0, 9.81]), (len(t_imu), 1)
+                        ),
+                    ),
+                )
+                return write_dataset(ds, root / parent / leaf)
+
+            lf1 = write_seg("seg01", "left_front", topic_a, "left_front", 1000.0)
+            lf2 = write_seg("seg02", "left_front", topic_a, "left_front", 2000.0)
+            rb1 = write_seg("seg01", "right_back", topic_b, "right_back", 1000.0)
+            rb2 = write_seg("seg02", "right_back", topic_b, "right_back", 2000.0)
+
+            cfg = SegmentedDualCalibrationConfig(
+                lidar_a_topic=topic_a,
+                lidar_b_topic=topic_b,
+            )
+            inputs_a, inputs_b, canon_a, canon_b = _partition_canonical_dual_inputs(
+                [lf1, lf2, rb1, rb2], cfg
+            )
+            self.assertEqual(inputs_a, [lf1, lf2])
+            self.assertEqual(inputs_b, [rb1, rb2])
+            self.assertEqual(set(canon_a.values()), {lf1, lf2})
+            self.assertEqual(set(canon_b.values()), {rb1, rb2})
+            self.assertEqual(len(canon_a), 2)
+            self.assertEqual(len(canon_b), 2)
+            self.assertNotIn("left_front", canon_a)
+            self.assertNotIn(topic_a, canon_a)
+            self.assertNotIn("right_back", canon_b)
+            self.assertNotIn(topic_b, canon_b)
+
+            screen_a = screen_segments(
+                inputs_a, root / "scr_a", SegmentScreeningConfig(lidar_topic=topic_a)
+            )
+            scr_ids_a = [s["segment_id"] for s in screen_a["segments"]]
+            self.assertEqual(len(set(scr_ids_a)), 2)
+            self.assertEqual(set(scr_ids_a), set(canon_a.keys()))
+
+            collected_a = _collect_sensor_segments(
+                screen_a,
+                by_id={},
+                by_files={},
+                canon_by_id=canon_a,
+                kind="canonical",
+                lidar_topic=topic_a,
+                imu_topic_override="/apollo/sensor/gnss/corrected_imu",
+                cfg_single=SegmentedCalibrationConfig(),
+                cache_dir=None,
+            )
+            self.assertEqual(
+                {r["canonical_path"] for r in collected_a["static_records"]},
+                {lf1, lf2},
+            )
+
     def test_analytical_j_tau_matches_finite_difference(self) -> None:
         t_imu = np.arange(0.0, 5.0, 0.01)
         imu_w = np.column_stack(
@@ -1017,6 +1249,356 @@ class SegmentedWorkflowTest(unittest.TestCase):
             self.assertAlmostEqual(geom["chassis_yaw_in_imu_deg"], 1.0, delta=0.01)
             self.assertLess(geom["left_collinear_x_diff_mm"], 0.1)
             self.assertLess(geom["right_collinear_x_diff_mm"], 0.1)
+
+    def test_imu2base_4panel_figure_with_static_cloud_and_review_figures(self) -> None:
+        from lidar2imu.algorithms.imu2base_calib import (
+            _load_binary_pcd_xyz_rgb,
+            _render_imu2base_figure,
+            _write_binary_pcd_xyz_rgb,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "imu2base_out"
+            T_B_I = np.eye(4, dtype=np.float64)
+            T_B_I[:3, 3] = [-0.90, -0.07, 0.76]
+            base_lidars = {
+                "left_front": np.array(
+                    [[1, 0, 0, -1.16], [0, 1, 0, 6.27], [0, 0, 1, 1.05], [0, 0, 0, 1]],
+                    dtype=np.float64,
+                ),
+                "right_front": np.array(
+                    [[1, 0, 0, 1.16], [0, 1, 0, 6.27], [0, 0, 1, 1.02], [0, 0, 0, 1]],
+                    dtype=np.float64,
+                ),
+                "left_back": np.array(
+                    [[1, 0, 0, -1.16], [0, 1, 0, -6.27], [0, 0, 1, 1.04], [0, 0, 0, 1]],
+                    dtype=np.float64,
+                ),
+                "right_back": np.array(
+                    [[1, 0, 0, 1.16], [0, 1, 0, -6.27], [0, 0, 1, 1.01], [0, 0, 0, 1]],
+                    dtype=np.float64,
+                ),
+            }
+            rng = np.random.default_rng(7)
+            pts = np.column_stack(
+                [
+                    rng.uniform(-10, 10, 600),
+                    rng.uniform(-12, 12, 600),
+                    np.concatenate([np.zeros(300), rng.uniform(0.2, 2.5, 300)]),
+                ]
+            )
+            rgb = np.full(len(pts), 0x001F77B4, dtype=np.uint32)
+            pcd_path = Path(tmp) / "cloud.pcd"
+            _write_binary_pcd_xyz_rgb(pts, rgb, pcd_path)
+            pts_loaded, rgb_loaded = _load_binary_pcd_xyz_rgb(pcd_path)
+            fig_path = _render_imu2base_figure(
+                T_B_I=T_B_I,
+                base_lidars=base_lidars,
+                rect_info={},
+                motion_info={},
+                heading_audit={},
+                yaw_source="rectangle",
+                output_dir=out_dir,
+                static_cloud_base_xyz=pts_loaded,
+                static_cloud_rgb=rgb_loaded,
+                z_spread_cm=4.0,
+                ground_depth_shift_m=0.0,
+            )
+            self.assertIsNotNone(fig_path)
+            diag_png = out_dir / "diagnostics" / "imu2base_review.png"
+            rev_png = out_dir / "review_figures" / "imu2base_review.png"
+            self.assertTrue(diag_png.is_file())
+            self.assertTrue(rev_png.is_file())
+            self.assertGreater(rev_png.stat().st_size, 20000)
+
+    def test_paradigm_three_tier_review_figures_separation(self) -> None:
+        from lidar2imu.evaluation.paradigm import (
+            render_before_after_bev_and_cdf,
+            write_lidar2imu_paradigm_outputs,
+        )
+        from lidar2imu.evaluation.rig_review import render_rig_review_board
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "paradigm_out"
+            diag_dir = out_dir / "diagnostics"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            fake_png = diag_dir / "sample_plot.png"
+            fake_png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            res = write_lidar2imu_paradigm_outputs(
+                output_dir=out_dir,
+                module_name="test_three_tier",
+                representation="se3_dual",
+                frames={"imu_frame": "imu", "lidar_a_frame": "left_front"},
+                extrinsics_list=[
+                    {
+                        "parent_frame": "imu",
+                        "child_frame": "left_front",
+                        "matrix": np.eye(4, dtype=np.float64),
+                        "time_offset_ms": 0.0,
+                    }
+                ],
+                data_accounting={
+                    "segment_count": 2,
+                    "included_segments": 2,
+                    "coverage_ratio_all_segments": 1.0,
+                    "dropped_scans_count": 0,
+                },
+                segment_rows=[
+                    {"segment_id": "s1", "included_in_joint": True},
+                    {"segment_id": "s2", "included_in_joint": True},
+                ],
+                gates=[
+                    {
+                        "name": "sample_gate",
+                        "status": "pass",
+                        "severity": "required",
+                        "evidence": "ok",
+                    }
+                ],
+                coarse_metrics={"healthy_l2l_edges": 4, "total_l2l_edges": 15},
+                fine_metrics={
+                    "holdout_wall_gap_cm": 4.99,
+                    "holdout_p3_rot_deg": 0.33,
+                    "holdout_p3_trans_cm": 3.85,
+                    "cross_segment_trans_std_cm": 1.8,
+                    "delta_z_cm": 1.2,
+                },
+                pass_recommendation="accepted",
+                review_recommendation="review_only",
+                fail_recommendation="rejected",
+                custom_plots=[str(fake_png)],
+            )
+            rev_dir = out_dir / "review_figures"
+            self.assertTrue(rev_dir.is_dir())
+            rev_files = list(rev_dir.iterdir())
+            self.assertEqual(len(rev_files), 1)
+            self.assertEqual(rev_files[0].suffix, ".png")
+            # Hard-linked single source (same inode when on same filesystem)
+            self.assertEqual(rev_files[0].stat().st_ino, fake_png.stat().st_ino)
+            self.assertEqual(res["review_figures_dir"], str(rev_dir.resolve()))
+            self.assertTrue((out_dir / "debug" / "debug_index.yaml").is_file())
+            self.assertIn("git_sha", res["provenance"])
+            html_txt = Path(res["customer_report_html"]).read_text(encoding="utf-8")
+            self.assertIn("review_figures/01_sample_plot.png", html_txt)
+            self.assertIn("4.99 cm", html_txt)
+            self.assertIn("4 / 15", html_txt)
+            self.assertIn("溯源：git=", html_txt)
+            self.assertIn("<details>", html_txt)
+            self.assertLess(
+                html_txt.index("review_figures/01_sample_plot.png"),
+                html_txt.index("<details>"),
+            )
+
+            # P0/P1: 2x3 4-corner board + Before/After residual CDF
+            rng = np.random.default_rng(11)
+            wall_x = np.full(120, 8.0) + rng.normal(0, 0.03, 120)
+            wall_y = rng.uniform(-2.0, 2.0, 120)
+            wall_z = rng.uniform(0.5, 2.2, 120)
+            gnd = np.column_stack(
+                [
+                    rng.uniform(-6, 6, 150),
+                    rng.uniform(-6, 6, 150),
+                    rng.normal(0.0, 0.02, 150),
+                ]
+            )
+            pts_c = np.vstack([np.column_stack([wall_x, wall_y, wall_z]), gnd])
+            clouds_4 = {
+                name: pts_c + rng.normal(0, 0.01, pts_c.shape)
+                for name in ("left_front", "right_front", "left_back", "right_back")
+            }
+            base_lidars = {
+                "left_front": np.array(
+                    [[1, 0, 0, -1.16], [0, 1, 0, 6.27], [0, 0, 1, 1.04], [0, 0, 0, 1]],
+                    dtype=np.float64,
+                ),
+                "right_front": np.array(
+                    [[1, 0, 0, 1.16], [0, 1, 0, 6.27], [0, 0, 1, 1.01], [0, 0, 0, 1]],
+                    dtype=np.float64,
+                ),
+                "left_back": np.array(
+                    [[1, 0, 0, -1.16], [0, 1, 0, -6.27], [0, 0, 1, 1.04], [0, 0, 0, 1]],
+                    dtype=np.float64,
+                ),
+                "right_back": np.array(
+                    [[1, 0, 0, 1.16], [0, 1, 0, -6.27], [0, 0, 1, 0.99], [0, 0, 0, 1]],
+                    dtype=np.float64,
+                ),
+            }
+            T_B_I = np.eye(4, dtype=np.float64)
+            T_B_I[:3, 3] = [-0.90, -0.07, 0.76]
+            rig_out = Path(tmp) / "rig_board"
+            board_p = render_rig_review_board(
+                T_B_I=T_B_I,
+                base_lidars=base_lidars,
+                rect_info={},
+                motion_info={},
+                heading_audit={},
+                yaw_source="rectangle",
+                output_dir=rig_out,
+                sensor_clouds_base=clouds_4,
+                z_spread_cm=5.0,
+                ground_depth_shift_m=0.0,
+            )
+            self.assertIsNotNone(board_p)
+            self.assertTrue(
+                (rig_out / "review_figures" / "imu2base_review.png").is_file()
+            )
+            self.assertEqual(
+                (rig_out / "review_figures" / "imu2base_review.png").stat().st_ino,
+                (rig_out / "diagnostics" / "imu2base_review.png").stat().st_ino,
+            )
+            ba_out = rig_out / "review_figures" / "imu2base_before_after_cdf.png"
+            ba_p = render_before_after_bev_and_cdf(
+                before_xyz=pts_c + np.array([0.0, 0.0, 0.12]),
+                after_xyz=pts_c,
+                out_path=ba_out,
+            )
+            self.assertIsNotNone(ba_p)
+            self.assertGreater(ba_out.stat().st_size, 15000)
+
+    def test_review_fixes_cdf_ground_mask_config_hash_and_stale_prune(self) -> None:
+        import yaml
+
+        from lidar2imu.algorithms.segmented_dual_calib import (
+            SegmentedDualCalibrationConfig,
+            _partition_canonical_dual_inputs,
+        )
+        from lidar2imu.evaluation.paradigm import (
+            collect_run_provenance,
+            render_before_after_bev_and_cdf,
+            write_lidar2imu_paradigm_outputs,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) config_hash changes when solver config changes
+            p1 = collect_run_provenance(config_summary={"imu_height_m": 0.76})
+            p2 = collect_run_provenance(config_summary={"imu_height_m": 0.90})
+            self.assertNotEqual(p1["config_hash"], p2["config_hash"])
+
+            # 2) Stale PNG pruning + structured KPI dict fallback
+            out_dir = root / "p_out"
+            diag_dir = out_dir / "diagnostics"
+            rev_dir = out_dir / "review_figures"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            rev_dir.mkdir(parents=True, exist_ok=True)
+            stale = rev_dir / "99_stale.png"
+            stale.write_bytes(b"old")
+            cur_png = diag_dir / "fresh.png"
+            cur_png.write_bytes(b"\x89PNG\r\n\x1a\nfresh")
+            res = write_lidar2imu_paradigm_outputs(
+                output_dir=out_dir,
+                module_name="test_fix",
+                representation="se3_dual",
+                frames={"imu": "imu"},
+                extrinsics_list=[
+                    {
+                        "parent_frame": "imu",
+                        "child_frame": "left_front",
+                        "matrix": np.eye(4, dtype=np.float64),
+                    }
+                ],
+                data_accounting={
+                    "segment_count": 1,
+                    "included_segments": 1,
+                    "coverage_ratio_all_segments": 1.0,
+                    "dropped_scans_count": 0,
+                },
+                segment_rows=[{"segment_id": "s1", "included_in_joint": True}],
+                gates=[
+                    {
+                        "name": "g1",
+                        "status": "pass",
+                        "severity": "required",
+                        "evidence": "ok",
+                    }
+                ],
+                coarse_metrics={},
+                fine_metrics={
+                    "l2l_edge_count": 15,
+                    "healthy_l2l_edge_count": 4,
+                    "cross_segment_spread": {"rot_std_deg": 0.12, "trans_std_cm": 1.5},
+                },
+                pass_recommendation="accepted",
+                review_recommendation="review_only",
+                fail_recommendation="rejected",
+                custom_plots=[str(cur_png)],
+                config_summary={"shared_dual_tau": False, "imu_height_m": 0.76},
+            )
+            self.assertFalse(stale.exists())
+            html_txt = Path(res["customer_report_html"]).read_text(encoding="utf-8")
+            self.assertIn("4 / 15", html_txt)
+            self.assertIn("0.12° / 1.5 cm", html_txt)
+
+            # 3) Before/After CDF accepts raw ground at z=-1.2m + body at z=0
+            rng = np.random.default_rng(42)
+            gnd_after = np.column_stack(
+                [
+                    rng.uniform(-5, 5, 100),
+                    rng.uniform(-5, 5, 100),
+                    rng.normal(0.0, 0.02, 100),
+                ]
+            )
+            body_after = np.column_stack(
+                [
+                    rng.uniform(-1, 1, 80),
+                    rng.uniform(-2, 2, 80),
+                    rng.uniform(1.0, 1.4, 80),
+                ]
+            )
+            after = np.vstack([gnd_after, body_after])
+            before = after - np.array([0.0, 0.0, 1.2])
+            ba_p = render_before_after_bev_and_cdf(
+                before_xyz=before,
+                after_xyz=after,
+                out_path=root / "ba.png",
+                ground_mask=np.abs(after[:, 2]) <= 0.25,
+            )
+            self.assertIsNotNone(ba_p)
+            self.assertTrue((root / "ba.png").is_file())
+
+            # 4) dual-LiDAR cross_segment_spread keys (including valid 0.0)
+            from lidar2imu.evaluation.paradigm import _build_precision_kpis
+
+            kpis_dual = _build_precision_kpis(
+                final_acceptance={"status": "pass", "gates": []},
+                fine_metrics={
+                    "cross_segment_spread": {
+                        "sensor_a_rot_spread_deg": 0.0,
+                        "sensor_b_rot_spread_deg": 0.25,
+                        "sensor_a_trans_xy_spread_m": 0.032,
+                        "sensor_b_trans_xy_spread_m": 0.015,
+                    }
+                },
+            )
+            self.assertEqual(kpis_dual[1][1], "0.25° / 3.2 cm")
+
+            # 5) _partition_canonical_dual_inputs uses manifest only & rejects unknown
+            bad_ds = root / "bad_canon"
+            bad_ds.mkdir(parents=True, exist_ok=True)
+            (bad_ds / "dataset.yaml").write_text(
+                yaml.safe_dump({"topics": {"lidar": "/unknown/topic"}})
+            )
+            with self.assertRaises(ValueError):
+                _partition_canonical_dual_inputs(
+                    [bad_ds],
+                    SegmentedDualCalibrationConfig(
+                        lidar_a_topic="/a", lidar_b_topic="/b"
+                    ),
+                )
+            good_a = root / "good_a"
+            good_a.mkdir(parents=True, exist_ok=True)
+            (good_a / "dataset.yaml").write_text(
+                yaml.safe_dump({"topics": {"lidar": "/a"}})
+            )
+            sa, sb, ma, mb = _partition_canonical_dual_inputs(
+                [good_a],
+                SegmentedDualCalibrationConfig(lidar_a_topic="/a", lidar_b_topic="/b"),
+            )
+            self.assertEqual(len(sa), 1)
+            self.assertEqual(len(sb), 0)
+            self.assertEqual(len(ma), 1)
+            self.assertEqual(len(mb), 0)
 
 
 if __name__ == "__main__":

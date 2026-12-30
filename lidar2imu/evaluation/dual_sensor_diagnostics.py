@@ -115,6 +115,12 @@ class FastCanonicalScanAccess:
             if "measurement_timestamps_ns.npy" in names:
                 with zf.open("measurement_timestamps_ns.npy") as f_m:
                     lidar_meas = np.asarray(np.load(f_m), dtype=np.int64)
+            self.lidar_measurement_t_s = (
+                lidar_meas.astype(np.float64) * 1e-9 if lidar_meas is not None else None
+            )
+            self.lidar_dispatch_t_s = (
+                lidar_disp.astype(np.float64) * 1e-9 if lidar_disp is not None else None
+            )
 
             xyz_info = zf.getinfo("xyz.npy")
             time_info = zf.getinfo("point_time_s.npy")
