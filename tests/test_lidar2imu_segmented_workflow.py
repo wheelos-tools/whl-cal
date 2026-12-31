@@ -1600,6 +1600,343 @@ class SegmentedWorkflowTest(unittest.TestCase):
             self.assertEqual(len(ma), 1)
             self.assertEqual(len(mb), 0)
 
+    def test_imu2base_gravity_leveling_and_l2l_rigid_chain(self) -> None:
+        from lidar2imu.algorithms.imu2base_calib import (
+            Imu2BaseConfig,
+            calibrate_imu2base,
+        )
+        from lidar2imu.cli import build_parser
+        from lidar2lidar.extrinsic_io import load_extrinsics_file, save_extrinsics_yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Sloped road ground normal (~1.33 deg) vs true level gravity (~0.26 deg)
+            n_slope = np.array([-0.02314, 0.00495, 0.99972], dtype=np.float64)
+            u_grav = np.array([-0.00461, 0.00311, 0.99998], dtype=np.float64)
+            u_grav /= np.linalg.norm(u_grav)
+
+            # Build ideal 4-corner rig perpendicular to u_grav (width=2.32, rear=2.33)
+            def _mk_corner(x: float, y: float, h_above: float) -> np.ndarray:
+                # Plane u_grav · p = h_above
+                z = (h_above - (u_grav[0] * x + u_grav[1] * y)) / u_grav[2]
+                T = np.eye(4, dtype=np.float64)
+                T[:3, 3] = [x, y, z]
+                return T
+
+            T_map = {
+                "left_front": _mk_corner(-1.16, 6.27, 0.28),
+                "right_front": _mk_corner(1.16, 6.27, 0.26),
+                "left_back": _mk_corner(-1.16, -6.27, 0.28),
+                "right_back": _mk_corner(1.17, -6.27, 0.27),
+            }
+            p_lf = root / "imu_left_front_extrinsics.yaml"
+            save_extrinsics_yaml(
+                str(p_lf),
+                parent_frame="imu",
+                child_frame="left_front",
+                matrix=T_map["left_front"],
+                metadata={"imu_height_anchored": True, "imu_height_m": 0.76},
+            )
+            # Inject [+3.4, +0.7, -3.1] cm residual onto T_I_B vs L2L
+            T_I_B_bad = T_map["right_back"].copy()
+            T_I_B_bad[:3, 3] += np.array([0.034, 0.007, -0.031])
+            p_rb = root / "imu_right_back_extrinsics.yaml"
+            save_extrinsics_yaml(
+                str(p_rb),
+                parent_frame="imu",
+                child_frame="right_back",
+                matrix=T_I_B_bad,
+                metadata={"imu_height_anchored": True, "imu_height_m": 0.76},
+            )
+            l2l_dir = root / "l2l"
+            l2l_dir.mkdir()
+            for child in ("right_front", "left_back", "right_back"):
+                T_rel = np.linalg.inv(T_map["left_front"]) @ T_map[child]
+                save_extrinsics_yaml(
+                    str(l2l_dir / f"left_front_{child}_extrinsics.yaml"),
+                    parent_frame="left_front",
+                    child_frame=child,
+                    matrix=T_rel,
+                )
+
+            # 1) Legacy ground leveling + mixed corners exposes width warp & residual
+            rep_mix = calibrate_imu2base(
+                p_lf,
+                root / "out_mix",
+                Imu2BaseConfig(
+                    imu_height_m=0.76,
+                    ground_normal_imu=tuple(n_slope),
+                    ground_offset_d=1.00,
+                    gravity_normal_imu=tuple(u_grav),
+                    leveling_source="ground",
+                    l2l_rigid_chain=False,
+                    l2l_dir=l2l_dir,
+                    yaw_source="rectangle",
+                ),
+                imu_lidar_b_yaml=p_rb,
+            )
+            self.assertGreater(abs(rep_mix["checks"]["rig_width_diff_cm"]), 4.0)
+            self.assertEqual(rep_mix["gates"]["rig_width_diff_cm"]["status"], "WARN")
+            self.assertAlmostEqual(
+                rep_mix["checks"]["l2i_vs_l2l_residual"]["xy_cm"], 3.47, delta=0.15
+            )
+            self.assertAlmostEqual(
+                rep_mix["checks"]["l2i_vs_l2l_residual"]["dz_cm"], -3.1, delta=0.25
+            )
+            self.assertGreater(rep_mix["checks"]["ground_vs_gravity_deg"], 0.9)
+            self.assertEqual(
+                rep_mix["gates"]["ground_vs_gravity_deg"]["status"], "WARN"
+            )
+
+            # 2) Gravity leveling + L2L rigid chain eliminates tilt & width warp
+            rep_grav = calibrate_imu2base(
+                p_lf,
+                root / "out_grav",
+                Imu2BaseConfig(
+                    imu_height_m=0.76,
+                    ground_normal_imu=tuple(n_slope),
+                    ground_offset_d=1.00,
+                    gravity_normal_imu=tuple(u_grav),
+                    leveling_source="gravity",
+                    l2l_rigid_chain=True,
+                    l2l_dir=l2l_dir,
+                    yaw_source="rectangle",
+                ),
+                imu_lidar_b_yaml=p_rb,
+            )
+            self.assertEqual(
+                rep_grav["dof_provenance"]["roll_pitch"], "stationary_imu_gravity"
+            )
+            self.assertAlmostEqual(
+                rep_grav["base_to_imu"]["rpy_xyz_deg"][1], 0.264, delta=0.05
+            )
+            self.assertAlmostEqual(
+                rep_grav["checks"]["rig_width_diff_cm"], 1.0, delta=0.15
+            )
+            self.assertEqual(rep_grav["gates"]["rig_width_diff_cm"]["status"], "PASS")
+            self.assertLess(rep_grav["checks"]["lidar_z_spread_cm"], 3.0)
+            self.assertEqual(
+                rep_grav["gates"]["lidar_z_coplanarity_cm"]["status"], "PASS"
+            )
+            # Residual is STILL honestly reported (never hidden)
+            self.assertEqual(rep_grav["gates"]["l2i_vs_l2l_xy_cm"]["status"], "REVIEW")
+            T_B_I, *_ = load_extrinsics_file(rep_grav["extrinsics"]["base_link_imu"])
+            T_B_LF, *_ = load_extrinsics_file(
+                rep_grav["extrinsics"]["base_link_left_front"]
+            )
+            T_B_RB, *_ = load_extrinsics_file(
+                rep_grav["extrinsics"]["base_link_right_back"]
+            )
+            T_LF_RB_l2l = np.linalg.inv(T_map["left_front"]) @ T_map["right_back"]
+            np.testing.assert_allclose(T_B_LF @ T_LF_RB_l2l, T_B_RB, atol=1e-6)
+            self.assertAlmostEqual(float(T_B_I[2, 3]), 0.76, places=4)
+
+            # 3) Explicit unavailable leveling_source='gravity' must raise ValueError
+            with self.assertRaises(ValueError):
+                calibrate_imu2base(
+                    p_lf,
+                    root / "out_bad_grav",
+                    Imu2BaseConfig(
+                        imu_height_m=0.76,
+                        ground_normal_imu=tuple(n_slope),
+                        ground_offset_d=1.00,
+                        leveling_source="gravity",
+                        l2l_dir=l2l_dir,
+                        yaw_source="rectangle",
+                    ),
+                )
+
+            # 4) CLI parser supports new gravity/rigid flags
+            args = build_parser().parse_args(
+                [
+                    "calibrate-imu2base",
+                    "--imu-lidar-a-yaml",
+                    str(p_lf),
+                    "--imu-height-m",
+                    "0.76",
+                    "--gravity-normal",
+                    "-0.00461",
+                    "0.00311",
+                    "0.99998",
+                    "--leveling-source",
+                    "gravity",
+                    "--l2l-rigid-chain",
+                    "--output-dir",
+                    str(root / "cli_out"),
+                ]
+            )
+            self.assertEqual(args.leveling_source, "gravity")
+            self.assertTrue(args.l2l_rigid_chain)
+            self.assertEqual(len(args.gravity_normal), 3)
+
+    def test_compute_gravity_tilt_correction_and_sota_pipeline(self) -> None:
+        import math
+
+        from lidar2imu.algorithms.imu2base_calib import (
+            Imu2BaseConfig,
+            calibrate_imu2base,
+            compute_gravity_tilt_correction,
+        )
+        from lidar2lidar.extrinsic_io import load_extrinsics_file, save_extrinsics_yaml
+
+        # Exact synthetic recovery across multiple headings/slopes
+        R_bias = Rot.from_rotvec(
+            [math.radians(-0.22), math.radians(-0.41), 0.0]
+        ).as_matrix()
+        true_us = [
+            np.array([0.002, 0.003, 1.0]),
+            np.array([-0.006, 0.001, 1.0]),
+            np.array([0.004, -0.005, 1.0]),
+        ]
+        true_us = [u / np.linalg.norm(u) for u in true_us]
+        pairs = [(R_bias @ u, u) for u in true_us]
+        R_corr, info = compute_gravity_tilt_correction(pairs)
+        self.assertAlmostEqual(info["rx_deg"], 0.22, delta=0.01)
+        self.assertAlmostEqual(info["ry_deg"], 0.41, delta=0.01)
+        for n_i, u_i in pairs:
+            ang = math.degrees(
+                math.acos(np.clip(float((R_corr @ n_i) @ u_i), -1.0, 1.0))
+            )
+            self.assertLess(ang, 0.02)
+
+        # Reject implausible (> max_deg) tilt correction (frame/sign bug guard)
+        with self.assertRaises(ValueError):
+            compute_gravity_tilt_correction(
+                [(np.array([0.3, 0.0, 0.9539]), np.array([0.0, 0.0, 1.0]))],
+                max_correction_deg=5.0,
+            )
+
+        # End-to-end calibrate_imu2base with refine_gravity_tilt + rigid L2L chain
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            u_g = np.array([-0.00461, 0.00311, 0.99998], dtype=np.float64)
+            u_g /= np.linalg.norm(u_g)
+            # True flat rig perpendicular to u_g
+            T_true_lf = np.eye(4, dtype=np.float64)
+            T_true_lf[:3, 3] = [-1.16, 6.27, 0.28]
+            T_true_rf = np.eye(4, dtype=np.float64)
+            T_true_rf[:3, 3] = [1.16, 6.27, 0.27]
+            T_true_lb = np.eye(4, dtype=np.float64)
+            T_true_lb[:3, 3] = [-1.16, -6.27, 0.28]
+            T_true_rb = np.eye(4, dtype=np.float64)
+            T_true_rb[:3, 3] = [1.17, -6.27, 0.27]
+            # Inject common-mode tilt bias on T_I_A / T_I_B
+            T_bias = np.eye(4, dtype=np.float64)
+            T_bias[:3, :3] = R_bias
+            p_lf = root / "imu_left_front_extrinsics.yaml"
+            save_extrinsics_yaml(
+                str(p_lf),
+                parent_frame="imu",
+                child_frame="left_front",
+                matrix=T_bias @ T_true_lf,
+                metadata={"imu_height_anchored": True, "imu_height_m": 0.76},
+            )
+            l2l_dir = root / "l2l"
+            l2l_dir.mkdir()
+            for child, T_c in (
+                ("right_front", T_true_rf),
+                ("left_back", T_true_lb),
+                ("right_back", T_true_rb),
+            ):
+                save_extrinsics_yaml(
+                    str(l2l_dir / f"left_front_{child}_extrinsics.yaml"),
+                    parent_frame="left_front",
+                    child_frame=child,
+                    matrix=np.linalg.inv(T_true_lf) @ T_c,
+                )
+            rep = calibrate_imu2base(
+                p_lf,
+                root / "sota_out",
+                Imu2BaseConfig(
+                    imu_height_m=0.76,
+                    ground_normal_imu=tuple(R_bias @ u_g),
+                    ground_offset_d=1.00,
+                    gravity_normal_imu=tuple(u_g),
+                    leveling_source="gravity",
+                    l2l_rigid_chain=True,
+                    refine_gravity_tilt=True,
+                    gravity_tilt_pairs=tuple(pairs),
+                    l2l_dir=l2l_dir,
+                    yaw_source="rectangle",
+                ),
+            )
+            self.assertTrue(rep["checks"]["gravity_tilt_correction"]["applied"])
+            self.assertAlmostEqual(
+                rep["checks"]["gravity_tilt_correction"]["rx_deg"], 0.22, delta=0.02
+            )
+            self.assertAlmostEqual(
+                rep["checks"]["gravity_tilt_correction"]["ry_deg"], 0.41, delta=0.02
+            )
+            # Refined imu_left_front exported cleanly and agrees with T_true_lf
+            T_I_A_ref, *_ = load_extrinsics_file(
+                str(root / "sota_out" / "extrinsics" / "imu_left_front_extrinsics.yaml")
+            )
+            np.testing.assert_allclose(T_I_A_ref, T_true_lf, atol=1e-3)
+            self.assertLess(rep["checks"]["ground_vs_gravity_deg"], 0.05)
+            self.assertGreater(
+                rep["checks"]["pre_correction_ground_vs_gravity_deg"], 0.4
+            )
+            # Single-pair refine_gravity_tilt must reject (road slope hazard)
+            with self.assertRaises(ValueError):
+                calibrate_imu2base(
+                    p_lf,
+                    root / "bad_single_pair",
+                    Imu2BaseConfig(
+                        imu_height_m=0.76,
+                        ground_normal_imu=tuple(R_bias @ u_g),
+                        ground_offset_d=1.00,
+                        gravity_normal_imu=tuple(u_g),
+                        leveling_source="gravity",
+                        refine_gravity_tilt=True,
+                        l2l_dir=l2l_dir,
+                        yaw_source="rectangle",
+                    ),
+                )
+            # Non-existent imu_lidar_b_yaml must not export refined imu_right_back
+            self.assertNotIn("imu_right_back", rep["extrinsics"])
+            # l2l_rigid_chain=True with missing L2L edge must raise explicitly
+            p_rb_miss = root / "imu_right_back_extrinsics.yaml"
+            save_extrinsics_yaml(
+                str(p_rb_miss),
+                parent_frame="imu",
+                child_frame="right_back",
+                matrix=T_true_rb,
+            )
+            empty_l2l = root / "empty_l2l"
+            empty_l2l.mkdir()
+            with self.assertRaises(ValueError):
+                calibrate_imu2base(
+                    p_lf,
+                    root / "bad_rigid",
+                    Imu2BaseConfig(
+                        imu_height_m=0.76,
+                        ground_normal_imu=(0.0, 0.0, 1.0),
+                        ground_offset_d=1.00,
+                        l2l_dir=empty_l2l,
+                        l2l_rigid_chain=True,
+                        yaw_source="imu",
+                    ),
+                    imu_lidar_b_yaml=p_rb_miss,
+                )
+            # Missing imu_lidar_b_yaml path must not trigger spurious imu_right_back
+            rep_missing_b = calibrate_imu2base(
+                p_lf,
+                root / "missing_b_out",
+                Imu2BaseConfig(
+                    imu_height_m=0.76,
+                    ground_normal_imu=tuple(R_bias @ u_g),
+                    ground_offset_d=1.00,
+                    gravity_normal_imu=tuple(u_g),
+                    leveling_source="gravity",
+                    refine_gravity_tilt=True,
+                    gravity_tilt_pairs=tuple(pairs),
+                    l2l_dir=l2l_dir,
+                    yaw_source="rectangle",
+                ),
+                imu_lidar_b_yaml=root / "does_not_exist.yaml",
+            )
+            self.assertNotIn("imu_right_back", rep_missing_b["extrinsics"])
+
 
 if __name__ == "__main__":
     unittest.main()

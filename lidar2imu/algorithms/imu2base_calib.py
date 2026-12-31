@@ -51,6 +51,11 @@ class Imu2BaseConfig:
     yaw_source: str = "auto"  # auto | motion | rectangle | imu
     ground_normal_imu: tuple[float, float, float] | None = None
     ground_offset_d: float | None = None
+    gravity_normal_imu: tuple[float, float, float] | None = None
+    leveling_source: str = "ground"  # ground | gravity | auto
+    l2l_rigid_chain: bool = False
+    refine_gravity_tilt: bool = False
+    gravity_tilt_pairs: tuple[tuple[Any, Any], ...] | None = None
     static_pcd_path: Path | None = None
     sensor_pcds: dict[str, Path] | None = None
     l2l_dir: Path | None = None
@@ -604,6 +609,8 @@ def _evaluate_imu2base_gates(
     z_spread_cm: float,
     motion_info: dict[str, Any],
     heading_audit: dict[str, Any],
+    rig_width_diff_cm: float | None = None,
+    l2i_vs_l2l_xy_cm: float | None = None,
 ) -> tuple[dict[str, dict[str, Any]], str]:
     def _gate_val(
         val: float | None, pass_thr: float, review_thr: float, note: str
@@ -657,6 +664,18 @@ def _evaluate_imu2base_gates(
             0.3,
             1.0,
             "IMU-free straight motion vs 4-corner rectangle (bracket skew / crab)",
+        ),
+        "rig_width_diff_cm": _gate_val(
+            rig_width_diff_cm,
+            2.0,
+            4.0,
+            "4-corner rear-minus-front width difference in base_link XY",
+        ),
+        "l2i_vs_l2l_xy_cm": _gate_val(
+            l2i_vs_l2l_xy_cm,
+            3.0,
+            5.0,
+            "Cross-system XY residual between T_I_B and T_I_A @ T_A_B (L2L)",
         ),
     }
     statuses = [g["status"] for g in gates.values() if g["status"] != "SKIPPED"]
@@ -1077,6 +1096,27 @@ def _write_imu2base_html(report: dict[str, Any], output_dir: Path) -> Path:
         advice.append(
             f"<b>地面与重力自洽</b>：夹角 {gg_g.get('value')}°，" "Roll/Pitch 可信。"
         )
+    elif gg_g.get("status") in {"REVIEW", "WARN"}:
+        advice.append(
+            f"<b>地面法向与静止重力夹角偏大（{gg_g.get('value')}°）</b>："
+            "当前点云地面可能存在坡度或 L2I 倾角偏置，<b>建议</b>使用 "
+            "<code>--leveling-source gravity</code> + 多帧真静止 IMU 重力核验。"
+        )
+    wd_g = report["gates"].get("rig_width_diff_cm", {})
+    if wd_g.get("status") in {"REVIEW", "WARN"}:
+        advice.append(
+            f"<b>四角前后宽度差偏大（{wd_g.get('value')} cm）</b>："
+            "通常由混用 <code>T_I_B</code> 与 <code>T_I_A @ T_L2L</code> 导致；"
+            "<b>建议</b>启用 <code>--l2l-rigid-chain</code> 并核查跨系统残差。"
+        )
+    res_g = report["gates"].get("l2i_vs_l2l_xy_cm", {})
+    res_d = checks.get("l2i_vs_l2l_residual") or {}
+    if res_g.get("status") in {"REVIEW", "WARN"}:
+        advice.append(
+            f"<b>L2I 与 L2L 跨系统残差 {res_g.get('value')} cm XY</b>"
+            f"（dz={res_d.get('dz_cm')} cm，rot={res_d.get('rot_deg')}°）："
+            "<b>建议</b>核查 L2I 时间锚点与低重叠 L2L 边质量。"
+        )
     if cmp_i.get("available"):
         advice.append(
             f"<b>直行 odom 多帧墙厚对比</b>（{cmp_i.get('segment_id')}）："
@@ -1125,6 +1165,71 @@ def _build_t_b_i(
     return np.linalg.inv(T_I_B), T_I_B, xy_prov
 
 
+def compute_gravity_tilt_correction(
+    pairs: list[tuple[Any, Any]] | tuple[tuple[Any, Any], ...],
+    *,
+    max_correction_deg: float = 5.0,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Estimate minimal yaw-preserving 2-DoF SO(3) tilt aligning ground to gravity."""
+    if not pairs:
+        raise ValueError("gravity_tilt_pairs must be non-empty.")
+    dxs: list[float] = []
+    dys: list[float] = []
+    norm_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+    for n_raw, u_raw in pairs:
+        nv = np.asarray(n_raw, dtype=np.float64).reshape(3)
+        uv = np.asarray(u_raw, dtype=np.float64).reshape(3)
+        nn = float(np.linalg.norm(nv))
+        un = float(np.linalg.norm(uv))
+        if nn <= 1e-6 or un <= 1e-6:
+            raise ValueError("Zero-norm vector in gravity_tilt_pairs.")
+        nv = nv / nn
+        uv = uv / un
+        if nv[2] < 0.0:
+            nv = -nv
+        if uv[2] < 0.0:
+            uv = -uv
+        norm_pairs.append((nv, uv))
+        dxs.append(
+            math.asin(float(np.clip(uv[0], -1.0, 1.0)))
+            - math.asin(float(np.clip(nv[0], -1.0, 1.0)))
+        )
+        dys.append(
+            math.asin(float(np.clip(uv[1], -1.0, 1.0)))
+            - math.asin(float(np.clip(nv[1], -1.0, 1.0)))
+        )
+    theta_y = float(np.median(dxs))
+    theta_x = -float(np.median(dys))
+    rx_deg = math.degrees(theta_x)
+    ry_deg = math.degrees(theta_y)
+    norm_deg = math.hypot(rx_deg, ry_deg)
+    if norm_deg > float(max_correction_deg):
+        raise ValueError(
+            f"Gravity tilt correction {norm_deg:.2f}° exceeds safety cap "
+            f"{max_correction_deg:.2f}°; check frame/sign conventions."
+        )
+    R_corr = Rot.from_rotvec(
+        np.array([theta_x, theta_y, 0.0], dtype=np.float64)
+    ).as_matrix()
+    before_angs = [
+        math.degrees(math.acos(float(np.clip(nv @ uv, -1.0, 1.0))))
+        for nv, uv in norm_pairs
+    ]
+    after_angs = [
+        math.degrees(math.acos(float(np.clip((R_corr @ nv) @ uv, -1.0, 1.0))))
+        for nv, uv in norm_pairs
+    ]
+    return R_corr, {
+        "applied": True,
+        "pair_count": len(norm_pairs),
+        "rx_deg": round(rx_deg, 4),
+        "ry_deg": round(ry_deg, 4),
+        "norm_deg": round(norm_deg, 4),
+        "before_median_deg": round(float(np.median(before_angs)), 4),
+        "after_median_deg": round(float(np.median(after_angs)), 4),
+    }
+
+
 def _render_imu2base_figure(**kwargs: Any) -> str | None:
     """Thin wrapper delegating to the shared 2x3 rig review board."""
     from lidar2imu.evaluation.rig_review import render_rig_review_board
@@ -1154,7 +1259,15 @@ def calibrate_imu2base(
         and (payload_a.get("metadata") or {}).get("imu_height_anchored")
     )
 
+    if cfg.leveling_source not in {"ground", "gravity", "auto"}:
+        raise ValueError(
+            f"Unsupported leveling_source={cfg.leveling_source!r}; "
+            "expected 'ground', 'gravity', or 'auto'."
+        )
+
     corners_raw: dict[str, np.ndarray] = {frame_a: T_I_A_raw.copy()}
+    T_I_B_raw: np.ndarray | None = None
+    T_A_B_l2l: np.ndarray | None = None
     T_A_B_ref: np.ndarray | None = None
     if imu_lidar_b_yaml is not None and imu_lidar_b_yaml.is_file():
         T_I_B_raw, _, cf_b, _, _ = load_extrinsics_file(str(imu_lidar_b_yaml))
@@ -1171,20 +1284,100 @@ def calibrate_imu2base(
             elif cf == frame_a and pf and pf not in corners_raw:
                 corners_raw[pf] = T_I_A_raw @ np.linalg.inv(T_rel)
             if pf == frame_a and cf == frame_b:
+                T_A_B_l2l = T_rel
                 T_A_B_ref = T_rel
+            elif cf == frame_a and pf == frame_b:
+                T_A_B_l2l = np.linalg.inv(T_rel)
+                T_A_B_ref = T_A_B_l2l
+
+    l2l_rigid_chain_applied = bool(cfg.l2l_rigid_chain and T_A_B_l2l is not None)
+    if cfg.l2l_rigid_chain and T_I_B_raw is not None and T_A_B_l2l is None:
+        raise ValueError(
+            "l2l_rigid_chain=True requires a direct "
+            f"{frame_a} <-> {frame_b} transform in --l2l-dir."
+        )
+    if l2l_rigid_chain_applied:
+        corners_raw[frame_b] = T_I_A_raw @ T_A_B_l2l
 
     if cfg.ground_normal_imu is not None and cfg.ground_offset_d is not None:
-        n_g = np.asarray(cfg.ground_normal_imu, dtype=np.float64)
-        n_g /= max(1e-9, float(np.linalg.norm(n_g)))
+        n_ground = np.asarray(cfg.ground_normal_imu, dtype=np.float64)
+        n_ground /= max(1e-9, float(np.linalg.norm(n_ground)))
         d_g_old = float(cfg.ground_offset_d)
     elif cfg.static_pcd_path is not None and cfg.static_pcd_path.is_file():
-        n_g, d_g_old = fit_ground_plane_from_pcd(cfg.static_pcd_path)
+        n_ground, d_g_old = fit_ground_plane_from_pcd(cfg.static_pcd_path)
     else:
         raise ValueError(
             "Provide either --static-pcd or both --ground-normal and --ground-offset-d"
         )
 
+    heading_audit: dict[str, Any] = {"available": False}
+    if record_inputs:
+        heading_audit = evaluate_gnss_heading_and_motion(record_inputs, cfg)
+
+    grav_unit: np.ndarray | None = None
+    if cfg.gravity_normal_imu is not None:
+        g_raw = np.asarray(cfg.gravity_normal_imu, dtype=np.float64)
+        g_norm = float(np.linalg.norm(g_raw))
+        if g_norm > 1e-6:
+            grav_unit = g_raw / g_norm
+            if grav_unit[2] < 0.0:
+                grav_unit = -grav_unit
+    elif "static_gravity_in_imu" in heading_audit:
+        g_raw = np.asarray(heading_audit["static_gravity_in_imu"], dtype=np.float64)
+        g_norm = float(np.linalg.norm(g_raw))
+        if g_norm > 1e-6:
+            grav_unit = g_raw / g_norm
+            if grav_unit[2] < 0.0:
+                grav_unit = -grav_unit
+
+    if cfg.leveling_source == "gravity":
+        if grav_unit is None:
+            raise ValueError(
+                "leveling_source='gravity' requested, but no stationary IMU gravity "
+                "vector is available (provide --gravity-normal or --input with "
+                "stationary IMU data)."
+            )
+        n_g = grav_unit
+        roll_pitch_prov = "stationary_imu_gravity"
+    elif cfg.leveling_source == "auto" and grav_unit is not None:
+        n_g = grav_unit
+        roll_pitch_prov = "stationary_imu_gravity"
+    else:
+        n_g = n_ground
+        roll_pitch_prov = "static_ground_normal"
+
     dz_shift = 0.0 if already_anchored else (d_g_old - float(cfg.imu_height_m))
+    pre_corr_ground_vs_grav_deg: float | None = (
+        round(
+            math.degrees(math.acos(np.clip(float(n_ground @ grav_unit), -1.0, 1.0))),
+            3,
+        )
+        if grav_unit is not None
+        else None
+    )
+    grav_tilt_info: dict[str, Any] = {"applied": False}
+    R_corr_applied: np.ndarray | None = None
+    if cfg.refine_gravity_tilt:
+        if not cfg.gravity_tilt_pairs or len(cfg.gravity_tilt_pairs) < 2:
+            raise ValueError(
+                "refine_gravity_tilt=True requires >= 2 stationary "
+                "(ground_normal, gravity_normal) pairs via gravity_tilt_pairs / "
+                "--gravity-tilt-pairs-yaml to avoid absorbing single-site road slope."
+            )
+        R_corr_applied, grav_tilt_info = compute_gravity_tilt_correction(
+            list(cfg.gravity_tilt_pairs)
+        )
+        T_corr = np.eye(4, dtype=np.float64)
+        T_corr[:3, :3] = R_corr_applied
+        T_I_A_raw = T_corr @ T_I_A_raw
+        if T_I_B_raw is not None:
+            T_I_B_raw = T_corr @ T_I_B_raw
+        n_ground = R_corr_applied @ n_ground
+        n_ground /= max(1e-9, float(np.linalg.norm(n_ground)))
+        corners_raw = {k: (T_corr @ T_c) for k, T_c in corners_raw.items()}
+        if cfg.leveling_source == "ground":
+            n_g = n_ground
+
     shift_vec = dz_shift * n_g
     corners_I: dict[str, np.ndarray] = {}
     for cname, T_raw in corners_raw.items():
@@ -1268,10 +1461,49 @@ def calibrate_imu2base(
             "method": "imu2base_calibration",
             "imu_height_m": float(cfg.imu_height_m),
             "yaw_source": chosen_yaw_source,
+            "leveling_source": roll_pitch_prov,
+            "l2l_rigid_chain": l2l_rigid_chain_applied,
             "xy_provenance": xy_provenance,
         },
     )
     exported[f"{cfg.base_frame}_{imu_frame}"] = str(p_bi.resolve())
+
+    if R_corr_applied is not None:
+        p_ia_out = ext_dir / extrinsics_filename(imu_frame, frame_a)
+        save_extrinsics_yaml(
+            str(p_ia_out),
+            parent_frame=imu_frame,
+            child_frame=frame_a,
+            matrix=corners_I[frame_a],
+            metadata={
+                "method": "gravity_tilt_refined_l2i",
+                "imu_height_anchored": True,
+                "imu_height_m": float(cfg.imu_height_m),
+                "gravity_tilt_rx_deg": grav_tilt_info["rx_deg"],
+                "gravity_tilt_ry_deg": grav_tilt_info["ry_deg"],
+            },
+        )
+        exported[f"{imu_frame}_{frame_a}"] = str(p_ia_out.resolve())
+        if frame_b in corners_I and T_I_B_raw is not None:
+            p_ib_out = ext_dir / extrinsics_filename(imu_frame, frame_b)
+            save_extrinsics_yaml(
+                str(p_ib_out),
+                parent_frame=imu_frame,
+                child_frame=frame_b,
+                matrix=corners_I[frame_b],
+                metadata={
+                    "method": (
+                        "gravity_tilt_refined_l2l_rigid_chain"
+                        if l2l_rigid_chain_applied
+                        else "gravity_tilt_refined_l2i"
+                    ),
+                    "imu_height_anchored": True,
+                    "imu_height_m": float(cfg.imu_height_m),
+                    "gravity_tilt_rx_deg": grav_tilt_info["rx_deg"],
+                    "gravity_tilt_ry_deg": grav_tilt_info["ry_deg"],
+                },
+            )
+            exported[f"{imu_frame}_{frame_b}"] = str(p_ib_out.resolve())
 
     base_lidars: dict[str, np.ndarray] = {}
     for cname, T_I_L in corners_I.items():
@@ -1306,16 +1538,51 @@ def calibrate_imu2base(
         )
         exported[f"{cfg.base_frame}_{cf}"] = str(p_bc.resolve())
 
-    heading_audit: dict[str, Any] = {"available": False}
-    if record_inputs:
-        heading_audit = evaluate_gnss_heading_and_motion(record_inputs, cfg)
-
     ground_vs_grav_deg: float | None = None
-    if "static_gravity_in_imu" in heading_audit:
-        f_hat = np.asarray(heading_audit["static_gravity_in_imu"], dtype=np.float64)
+    if grav_unit is not None:
         ground_vs_grav_deg = round(
-            math.degrees(math.acos(np.clip(float(n_g @ f_hat), -1.0, 1.0))), 3
+            math.degrees(math.acos(np.clip(float(n_ground @ grav_unit), -1.0, 1.0))),
+            3,
         )
+
+    l2i_vs_l2l_residual: dict[str, float] | None = None
+    if T_I_B_raw is not None and T_A_B_l2l is not None:
+        T_B_l2i = T_I_B_raw.copy()
+        T_B_l2i[:3, 3] = T_B_l2i[:3, 3] + shift_vec
+        T_B_l2l = T_I_A_raw @ T_A_B_l2l
+        T_B_l2l[:3, 3] = T_B_l2l[:3, 3] + shift_vec
+        p_b_l2i = (T_B_I @ T_B_l2i)[:3, 3]
+        p_b_l2l = (T_B_I @ T_B_l2l)[:3, 3]
+        d_cm = (p_b_l2i - p_b_l2l) * 100.0
+        d_rot = float(
+            np.degrees(
+                np.linalg.norm(
+                    Rot.from_matrix(T_B_l2l[:3, :3].T @ T_B_l2i[:3, :3]).as_rotvec()
+                )
+            )
+        )
+        l2i_vs_l2l_residual = {
+            "dx_cm": round(float(d_cm[0]), 2),
+            "dy_cm": round(float(d_cm[1]), 2),
+            "dz_cm": round(float(d_cm[2]), 2),
+            "xy_cm": round(float(np.linalg.norm(d_cm[:2])), 2),
+            "norm_cm": round(float(np.linalg.norm(d_cm)), 2),
+            "rot_deg": round(d_rot, 3),
+        }
+
+    rig_width_diff_cm: float | None = None
+    if {"left_front", "right_front", "left_back", "right_back"} <= set(base_lidars):
+        wf = float(
+            np.linalg.norm(
+                base_lidars["right_front"][:2, 3] - base_lidars["left_front"][:2, 3]
+            )
+        )
+        wb = float(
+            np.linalg.norm(
+                base_lidars["right_back"][:2, 3] - base_lidars["left_back"][:2, 3]
+            )
+        )
+        rig_width_diff_cm = round((wb - wf) * 100.0, 2)
 
     z_vals = [float(T[2, 3]) for T in base_lidars.values()]
     z_spread_cm = round((max(z_vals) - min(z_vals)) * 100.0, 2) if z_vals else 0.0
@@ -1324,6 +1591,10 @@ def calibrate_imu2base(
         z_spread_cm=z_spread_cm,
         motion_info=motion_info,
         heading_audit=heading_audit,
+        rig_width_diff_cm=rig_width_diff_cm,
+        l2i_vs_l2l_xy_cm=(
+            l2i_vs_l2l_residual["xy_cm"] if l2i_vs_l2l_residual is not None else None
+        ),
     )
     cloud_base_xyz: np.ndarray | None = None
     cloud_raw_imu_xyz: np.ndarray | None = None
@@ -1341,7 +1612,10 @@ def calibrate_imu2base(
         pts_i, rgb_i = _load_binary_pcd_xyz_rgb(cfg.static_pcd_path)
         if len(pts_i) > 0:
             cloud_raw_imu_xyz = pts_i
-            pts_i_shifted = pts_i + shift_vec
+            pts_i_eff = (
+                pts_i @ R_corr_applied.T if R_corr_applied is not None else pts_i
+            )
+            pts_i_shifted = pts_i_eff + shift_vec
             cloud_base_xyz = pts_i_shifted @ T_B_I[:3, :3].T + T_B_I[:3, 3]
             cloud_rgb = rgb_i
 
@@ -1388,10 +1662,17 @@ def calibrate_imu2base(
 
     cloud_z_stats: dict[str, float] = {}
     if cfg.static_pcd_path is not None and cfg.static_pcd_path.is_file():
+        T_B_I_cloud = T_B_I.copy()
+        shift_cloud = shift_vec
+        if R_corr_applied is not None:
+            T_corr_c = np.eye(4, dtype=np.float64)
+            T_corr_c[:3, :3] = R_corr_applied
+            T_B_I_cloud = T_B_I @ T_corr_c
+            shift_cloud = R_corr_applied.T @ shift_vec
         bev_img, base_pcd, cloud_z_stats = _render_base_link_static_cloud_bev(
             static_pcd_path=cfg.static_pcd_path,
-            T_B_I=T_B_I,
-            shift_vec=shift_vec,
+            T_B_I=T_B_I_cloud,
+            shift_vec=shift_cloud,
             base_lidars=base_lidars,
             yaw_source=chosen_yaw_source,
             output_dir=output_dir,
@@ -1433,6 +1714,9 @@ def calibrate_imu2base(
             config_summary={
                 "imu_height_m": float(cfg.imu_height_m),
                 "yaw_source": chosen_yaw_source,
+                "leveling_source": cfg.leveling_source,
+                "l2l_rigid_chain": l2l_rigid_chain_applied,
+                "refine_gravity_tilt": bool(cfg.refine_gravity_tilt),
                 "base_frame": cfg.base_frame,
                 "imu_frame": imu_frame,
             }
@@ -1443,7 +1727,7 @@ def calibrate_imu2base(
         "ground_depth_shift_m": round(float(dz_shift), 4),
         "yaw_source": chosen_yaw_source,
         "dof_provenance": {
-            "roll_pitch": "static_ground_normal",
+            "roll_pitch": roll_pitch_prov,
             "xy_origin": xy_provenance,
             "z_origin": "measured_imu_height_m",
             "yaw": chosen_yaw_source,
@@ -1468,9 +1752,14 @@ def calibrate_imu2base(
         },
         "gates": gates,
         "checks": {
-            "ground_normal_in_imu": [round(float(v), 5) for v in n_g],
+            "ground_normal_in_imu": [round(float(v), 5) for v in n_ground],
+            "leveling_normal_in_imu": [round(float(v), 5) for v in n_g],
             "ground_vs_gravity_deg": ground_vs_grav_deg,
+            "pre_correction_ground_vs_gravity_deg": pre_corr_ground_vs_grav_deg,
+            "gravity_tilt_correction": grav_tilt_info,
             "lidar_z_spread_cm": z_spread_cm,
+            "rig_width_diff_cm": rig_width_diff_cm,
+            "l2i_vs_l2l_residual": l2i_vs_l2l_residual,
             "static_cloud_ground_z": cloud_z_stats,
             "rectangle": rect_info,
             "dual_lidar_straight_motion": motion_info,

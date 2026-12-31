@@ -1614,7 +1614,18 @@ def _add_calibrate_dual_segments(subparsers) -> None:
 
 def _calibrate_imu2base(args: argparse.Namespace) -> None:
     gn = tuple(args.ground_normal) if args.ground_normal is not None else None
+    grav_n = tuple(args.gravity_normal) if args.gravity_normal is not None else None
     xy_ov = tuple(args.base_xy_m) if args.base_xy_m is not None else None
+    tilt_pairs = None
+    if args.gravity_tilt_pairs_yaml is not None:
+        raw_pairs = yaml.safe_load(
+            args.gravity_tilt_pairs_yaml.read_text(encoding="utf-8")
+        )
+        if not isinstance(raw_pairs, list):
+            raise ValueError("--gravity-tilt-pairs-yaml must contain a YAML list")
+        tilt_pairs = tuple(
+            (item["ground_normal"], item["gravity_normal"]) for item in raw_pairs
+        )
     cfg = Imu2BaseConfig(
         imu_height_m=args.imu_height_m,
         imu_frame=args.imu_frame,
@@ -1622,6 +1633,11 @@ def _calibrate_imu2base(args: argparse.Namespace) -> None:
         yaw_source=args.yaw_source,
         ground_normal_imu=gn,
         ground_offset_d=args.ground_offset_d,
+        gravity_normal_imu=grav_n,
+        leveling_source=args.leveling_source,
+        l2l_rigid_chain=bool(args.l2l_rigid_chain),
+        refine_gravity_tilt=bool(args.refine_gravity_tilt),
+        gravity_tilt_pairs=tilt_pairs,
         static_pcd_path=args.static_pcd,
         l2l_dir=args.l2l_dir,
         l2c_yamls=tuple(args.l2c_extrinsic_yaml or ()),
@@ -1659,6 +1675,15 @@ def _add_calibrate_imu2base(subparsers) -> None:
     parser.add_argument("--static-pcd", type=Path)
     parser.add_argument("--ground-normal", type=float, nargs=3)
     parser.add_argument("--ground-offset-d", type=float)
+    parser.add_argument("--gravity-normal", type=float, nargs=3)
+    parser.add_argument(
+        "--leveling-source",
+        choices=("ground", "gravity", "auto"),
+        default="ground",
+    )
+    parser.add_argument("--l2l-rigid-chain", action="store_true")
+    parser.add_argument("--refine-gravity-tilt", action="store_true")
+    parser.add_argument("--gravity-tilt-pairs-yaml", type=Path)
     parser.add_argument("--imu-height-m", type=float, required=True)
     parser.add_argument("--base-xy-m", type=float, nargs=2)
     parser.add_argument("--imu-frame", default="imu")
